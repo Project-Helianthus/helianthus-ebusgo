@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `protocol.Bus.SendOnce` for a single command attempt with per-request
+  evidence of no transmission, full transmission, or uncertain delivery.
+
 - Split the blocking START arbitration of the ENH transport into steps and
   move it, the asynchronous START request and the arbitration and post-grant
   window helpers to `transport/enh_arbitration.go`. `StartArbitration` now
