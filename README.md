@@ -105,6 +105,21 @@ prefix matchers keep their behavior. An explicit empty prefix matches every
 payload and is equivalent to PB/SB-only matching. Configure at most one payload
 matcher on each mapped command.
 
+## Single-attempt requests
+
+`protocol.Bus.SendOnce` returns the command's delivery state alongside the response
+and error. It attempts arbitration and command transmission at most once.
+`RequestNotSent` establishes that command transmission did not start.
+`RequestDeliveryUnknown` covers an attempted command whose complete transmission
+could not be established. `RequestSent` means the complete command was written
+and echoed, including cases with no response. Device acceptance and application
+require separate evidence.
+
+An error or cancellation can accompany any of the three delivery states. Treat
+unknown as a possible side effect. A request canceled before command transmission
+starts cannot send later. A response CRC retry asks the responder to repeat only
+its response. Use `Bus.Send` for the existing retry policy.
+
 ## Transport observations for baud-series consumers
 
 ENH and ENS implement the optional `transport.BaudObservability` interface.

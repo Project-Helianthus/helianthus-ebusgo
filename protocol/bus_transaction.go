@@ -103,9 +103,14 @@ type transactionAttempt struct {
 	attempt   uint16
 	startedAt time.Time
 	decoder   *busDecoder
+	delivery  *requestDelivery
 }
 
 func (b *Bus) sendTransaction(runCtx, reqCtx context.Context, frame Frame, attempt uint16) (*Frame, error) {
+	return b.transact(runCtx, reqCtx, frame, attempt, nil)
+}
+
+func (b *Bus) transact(runCtx, reqCtx context.Context, frame Frame, attempt uint16, delivery *requestDelivery) (*Frame, error) {
 	frameType := frame.Type()
 	if frameType == FrameTypeUnknown {
 		return nil, errUnknownFrameType
@@ -113,7 +118,7 @@ func (b *Bus) sendTransaction(runCtx, reqCtx context.Context, frame Frame, attem
 	if len(frame.Data) > 255 {
 		return nil, fmt.Errorf("frame data length %d exceeds eBUS maximum 255: %w", len(frame.Data), ebuserrors.ErrInvalidPayload)
 	}
-	tx := &transactionAttempt{frame: frame, frameType: frameType, attempt: attempt, startedAt: time.Now()}
+	tx := &transactionAttempt{frame: frame, frameType: frameType, attempt: attempt, startedAt: time.Now(), delivery: delivery}
 
 	telegram := buildInitiatorTelegram(frame)
 	tx.decoder = &busDecoder{}
@@ -174,10 +179,17 @@ func (b *Bus) commandIncludesSource() bool {
 // NACKRetries=1 this yields at most: 2 inner sends + re-arbitrate + 2 inner
 // sends = 4 total transmissions. This is correct per spec.
 func (b *Bus) sendCommandUntilAck(runCtx, reqCtx context.Context, tx *transactionAttempt, telegram []byte, includeSource bool) (bool, error) {
+	if tx.delivery != nil && !tx.delivery.begin() {
+		return false, reqCtx.Err()
+	}
 	acked := false
 	for commandAttempt := 0; commandAttempt < 2; commandAttempt++ {
 		if err := b.sendInitiatorTelegram(runCtx, reqCtx, telegram, includeSource); err != nil {
 			return false, err
+		}
+
+		if tx.delivery != nil {
+			tx.delivery.markSent()
 		}
 
 		if tx.frameType == FrameTypeBroadcast {
@@ -236,7 +248,7 @@ func (b *Bus) handleCommandAck(runCtx, reqCtx context.Context, tx *transactionAt
 			Request:    tx.frame,
 			HasRequest: true,
 		})
-		if commandAttempt == 0 {
+		if commandAttempt == 0 && tx.delivery == nil {
 			return false, nil
 		}
 		_ = b.sendEndOfMessage(runCtx, reqCtx)

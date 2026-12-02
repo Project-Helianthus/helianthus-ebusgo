@@ -72,9 +72,10 @@ func DefaultBusConfig() BusConfig {
 }
 
 type busRequest struct {
-	frame Frame
-	ctx   context.Context
-	resp  chan busResult
+	frame    Frame
+	ctx      context.Context
+	resp     chan busResult
+	delivery *requestDelivery
 
 	// transportOp, when non-nil, marks this as a raw transport operation
 	// rather than a bus frame send. The run loop calls fn(transport) instead
@@ -208,11 +209,16 @@ func (b *Bus) Run(ctx context.Context) {
 
 // Send enqueues a frame for prioritized sending and waits for the response.
 func (b *Bus) Send(ctx context.Context, frame Frame) (*Frame, error) {
+	_, response, err := b.send(ctx, frame, nil)
+	return response, err
+}
+
+func (b *Bus) send(ctx context.Context, frame Frame, delivery *requestDelivery) (RequestDelivery, *Frame, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return RequestNotSent, nil, err
 	}
 
 	// Phase C M-C5: enforce frame-type addressing contract before any
@@ -222,19 +228,20 @@ func (b *Bus) Send(ctx context.Context, frame Frame) (*Frame, error) {
 	// AD26 (validator contract).
 	if err := frame.Validate(); err != nil {
 		atomic.AddUint64(&invalidFrameAddressTotal, 1)
-		return nil, err
+		return RequestNotSent, nil, err
 	}
 
 	b.queueMu.Lock()
 	if b.closed {
 		b.queueMu.Unlock()
-		return nil, ebuserrors.ErrTransportClosed
+		return RequestNotSent, nil, ebuserrors.ErrTransportClosed
 	}
 	if b.queue.Len() >= b.outCap {
 		b.queueMu.Unlock()
-		return nil, ebuserrors.ErrQueueFull
+		return RequestNotSent, nil, ebuserrors.ErrQueueFull
 	}
 	request := &busRequest{
+		delivery: delivery,
 		frame: Frame{
 			Source:    frame.Source,
 			Target:    frame.Target,
@@ -257,9 +264,9 @@ func (b *Bus) Send(ctx context.Context, frame Frame) (*Frame, error) {
 
 	select {
 	case result := <-request.resp:
-		return result.frame, result.err
+		return delivery.state(), result.frame, result.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return delivery.cancel(), nil, ctx.Err()
 	}
 }
 
@@ -352,6 +359,9 @@ func (b *Bus) handleRequest(runCtx context.Context, request *busRequest) busResu
 		return busResult{err: err}
 	}
 
+	if request.delivery != nil {
+		return b.sendOnce(runCtx, request)
+	}
 	frame, err := b.sendWithRetries(runCtx, request)
 	return busResult{frame: frame, err: err}
 }
