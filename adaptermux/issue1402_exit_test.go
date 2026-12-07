@@ -177,9 +177,6 @@ func t02CheckArbitrationExit(t *testing.T, tc t02ExitCase, mode v8classifier.Mod
 	m.logger = log.New(logWriter, "", 0)
 	m.v8 = v8classifier.New(mode)
 	m.cfg.StartDeadline = 60 * time.Second
-	if tc.retire == "deadline" || tc.timeout {
-		m.cfg.StartDeadline = 30 * time.Millisecond
-	}
 	m.cfg.IsKnownInitiatorByte = func(b byte) bool { return b != 0x71 }
 	tr := &t02ExitTransport{p3MockTransport: mock, steps: make(chan t02ExitStep)}
 	install := func() {
@@ -265,6 +262,18 @@ func t02CheckArbitrationExit(t *testing.T, tc t02ExitCase, mode v8classifier.Mod
 	case "commit":
 		tr.beforeCommit = func() { m.cancelPendingStart(selectedID) }
 	case "deadline":
+		// Dispatch has acknowledged the selecting SYN. Expire this physical
+		// START explicitly so the deadline cannot instead end admission or
+		// an unrelated follow-up bid. The real timers are tested separately.
+		m.stateMu.Lock()
+		pending := m.pendingStart
+		if pending == nil || pending.sessionID != selectedID || pending.deadline == nil {
+			m.stateMu.Unlock()
+			t.Fatal("selected START has no response deadline")
+		}
+		pending.deadline.Stop()
+		m.stateMu.Unlock()
+		m.expireStartDeadline(pending.notify, nil)
 		if selectedID != gatewaySessionID {
 			waitSelected()
 			want[selectedID] = append(want[selectedID], frame{sessionFrameFailed, 0x7f})
@@ -272,26 +281,31 @@ func t02CheckArbitrationExit(t *testing.T, tc t02ExitCase, mode v8classifier.Mod
 		}
 		select {
 		case result := <-selected:
-			if result.granted || result.err == nil {
-				t.Fatalf("expiry=%+v", result)
+			if result.granted || result.cancelled || result.initiator != 0x7f ||
+				result.err == nil || result.err.Error() != "adaptermux: START deadline expired" {
+				t.Fatalf("physical START expiry = %+v, error = %v", result, result.err)
 			}
 		case <-time.After(60 * time.Second):
 			t.Fatal("bid did not expire")
 		}
 	}
 	if tc.timeout {
-		deadline := time.Now().Add(60 * time.Second)
-		for {
-			m.stateMu.Lock()
-			absorbing := m.pendingStartAbsorb > 0
+		// The stale response stays outstanding up to this explicit timeout
+		// boundary. Run the callback with an elapsed due time before sending it.
+		m.stateMu.Lock()
+		if m.pendingStartAbsorb != 1 || m.pendingAbsorbResetTimer == nil {
 			m.stateMu.Unlock()
-			if !absorbing {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("absorb timeout did not retire the stale-response budget")
-			}
-			time.Sleep(time.Millisecond)
+			t.Fatal("retired START did not arm a stale-response timeout")
+		}
+		m.pendingAbsorbResetTimer.Stop()
+		m.pendingAbsorbResetDueAt = time.Now()
+		m.stateMu.Unlock()
+		m.fireAbsorbReset()
+		m.stateMu.Lock()
+		absorb := m.pendingStartAbsorb
+		m.stateMu.Unlock()
+		if absorb != 0 {
+			t.Fatalf("after absorb timeout: stale-response budget = %d, want 0", absorb)
 		}
 	}
 	if tc.boundary {
