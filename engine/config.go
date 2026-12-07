@@ -38,6 +38,18 @@ type WatchObserver interface {
 	Observe(key WatchKey) WatchObservation
 }
 
+const (
+	defaultObserveFirstRecentMessageCapacity       = 1024
+	defaultObserveFirstPeriodicityCapacity         = 256
+	defaultObserveFirstPeriodicityStaleTTL         = time.Hour
+	defaultObserveFirstSeriesBudget                = 1024
+	defaultObserveFirstWarmupConnectedWindow       = 30 * time.Second
+	defaultObserveFirstWarmupCompletedTransactions = 20
+	defaultObserveFirstWarmupPostResetWindow       = 5 * time.Second
+	defaultObserveFirstWarmupPostResetTransactions = 10
+	defaultObserveFirstWarmupOuterWindow           = 5 * time.Minute
+)
+
 type Config struct {
 	Transport                transport.RawTransport
 	PassiveTransport         transport.RawTransport // pre-configured passive transport (adapter-direct mode)
@@ -63,6 +75,18 @@ type Config struct {
 	PassiveDedupPendingCapacity            int
 	PassiveDedupRecoveryHysteresis         time.Duration
 	PassiveDedupRecoveryEventThreshold     int
+
+	BroadcastListen                         bool
+	EvidenceBaselineTopologySeed            []byte
+	ObserveFirstRecentMessageCapacity       int
+	ObserveFirstPeriodicityCapacity         int
+	ObserveFirstPeriodicityStaleTTL         time.Duration
+	ObserveFirstSeriesBudget                int
+	ObserveFirstWarmupConnectedWindow       time.Duration
+	ObserveFirstWarmupCompletedTransactions int
+	ObserveFirstWarmupPostResetWindow       time.Duration
+	ObserveFirstWarmupPostResetTransactions int
+	ObserveFirstWarmupOuterWindow           time.Duration
 
 	// Collaborator supplies the protocol decisions this package does not own.
 	Collaborator EngineCollaborator
@@ -98,6 +122,16 @@ func DefaultConfig() Config {
 		PassiveConfigDirectApply:               featureFlags.PassiveConfigDirectApply(),
 		ExternalWritePolicy:                    featureFlags.ExternalWritePolicy(),
 		ObserveFirstFlags:                      featureFlags,
+
+		ObserveFirstRecentMessageCapacity:       defaultObserveFirstRecentMessageCapacity,
+		ObserveFirstPeriodicityCapacity:         defaultObserveFirstPeriodicityCapacity,
+		ObserveFirstPeriodicityStaleTTL:         defaultObserveFirstPeriodicityStaleTTL,
+		ObserveFirstSeriesBudget:                defaultObserveFirstSeriesBudget,
+		ObserveFirstWarmupConnectedWindow:       defaultObserveFirstWarmupConnectedWindow,
+		ObserveFirstWarmupCompletedTransactions: defaultObserveFirstWarmupCompletedTransactions,
+		ObserveFirstWarmupPostResetWindow:       defaultObserveFirstWarmupPostResetWindow,
+		ObserveFirstWarmupPostResetTransactions: defaultObserveFirstWarmupPostResetTransactions,
+		ObserveFirstWarmupOuterWindow:           defaultObserveFirstWarmupOuterWindow,
 	}
 }
 
@@ -161,6 +195,36 @@ func applyDefaults(cfg Config) Config {
 		if cfg.TransportConfig.DialTimeout == 0 {
 			cfg.TransportConfig.DialTimeout = 5 * time.Second
 		}
+	}
+	if cfg.ObserveFirstRecentMessageCapacity <= 0 {
+		cfg.ObserveFirstRecentMessageCapacity = defaultObserveFirstRecentMessageCapacity
+	}
+	if cfg.ObserveFirstPeriodicityCapacity <= 0 {
+		cfg.ObserveFirstPeriodicityCapacity = defaultObserveFirstPeriodicityCapacity
+	}
+	if cfg.ObserveFirstPeriodicityStaleTTL <= 0 {
+		cfg.ObserveFirstPeriodicityStaleTTL = defaultObserveFirstPeriodicityStaleTTL
+	}
+	if cfg.ObserveFirstSeriesBudget <= 0 {
+		cfg.ObserveFirstSeriesBudget = defaultObserveFirstSeriesBudget
+	}
+	// With a pre-set passive transport, zero thresholds explicitly skip warmup.
+	if cfg.PassiveTransport == nil {
+		if cfg.ObserveFirstWarmupConnectedWindow <= 0 {
+			cfg.ObserveFirstWarmupConnectedWindow = defaultObserveFirstWarmupConnectedWindow
+		}
+		if cfg.ObserveFirstWarmupCompletedTransactions <= 0 {
+			cfg.ObserveFirstWarmupCompletedTransactions = defaultObserveFirstWarmupCompletedTransactions
+		}
+		if cfg.ObserveFirstWarmupPostResetWindow <= 0 {
+			cfg.ObserveFirstWarmupPostResetWindow = defaultObserveFirstWarmupPostResetWindow
+		}
+		if cfg.ObserveFirstWarmupPostResetTransactions <= 0 {
+			cfg.ObserveFirstWarmupPostResetTransactions = defaultObserveFirstWarmupPostResetTransactions
+		}
+	}
+	if cfg.ObserveFirstWarmupOuterWindow <= 0 {
+		cfg.ObserveFirstWarmupOuterWindow = defaultObserveFirstWarmupOuterWindow
 	}
 	flags := NormalizeObserveFirstFeatureFlags(cfg.ObserveFirstEnabled, cfg.PassiveStateDirectApply, cfg.PassiveConfigDirectApply, cfg.ExternalWritePolicy)
 	if cfg.ExternalWritePolicy == "" && !cfg.ObserveFirstEnabled && !cfg.PassiveStateDirectApply && !cfg.PassiveConfigDirectApply && cfg.ObserveFirstFlags.configured() {
