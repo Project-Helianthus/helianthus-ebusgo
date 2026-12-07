@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Let hosts classify eBUS open and connection failures and report bounded,
+  redacted cause text with `engine.OpenFailureClass` and `engine.OpenFailureCause`.
+  `engine.RejectConfig` marks configuration errors rejected before dialing.
+
 - Let drivers reuse the startup source-address policy with
   `engine.ResolveSourceSelectionPath`, `engine.StartupSourceSelectionConfigWithHint`
   and `engine.NewSourceSelectionBusAdapter`.
