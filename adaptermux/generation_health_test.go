@@ -117,8 +117,8 @@ func TestFatalProxyAcceptRetiresSessionsBeforeLoss(t *testing.T) {
 				returned := make(chan struct{})
 				go func() {
 					mux.connectionUseMu.Lock()
-					mux.connectionUseMu.Unlock()
 					close(returned)
+					mux.connectionUseMu.Unlock()
 				}()
 				select {
 				case <-returned:
