@@ -48,8 +48,9 @@ func WithFailureReport(raw RawTransport, report func(LossTrigger, error)) RawTra
 
 // WithPassiveFailureReport calls report synchronously on the first terminal
 // read error. It ignores cancellation, timeouts, driver unavailability and
-// stale generations. Context-aware reads are also ignored if their context
-// has ended when the error is observed.
+// stale generations. Invalid payloads and adapter resets are recoverable
+// unless the error also indicates a closed transport. Context-aware reads
+// are ignored if their context has ended when the error is observed.
 func WithPassiveFailureReport(raw RawTransport, report func(LossTrigger, error)) RawTransport {
 	return wrapFailureReport(raw, report, true)
 }
@@ -72,12 +73,17 @@ func (t *failureReportingTransport) readFailed(ctx context.Context, err error) {
 		t.callFailed(err)
 		return
 	}
-	if err != nil && (ctx == nil || ctx.Err() == nil) &&
-		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, ebuserrors.ErrTimeout) && !errors.Is(err, ErrDriverUnavailable) &&
-		!errors.Is(err, ErrStaleDriverGeneration) {
-		t.reportFailure(err)
+	if err == nil || (ctx != nil && ctx.Err() != nil) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ebuserrors.ErrTimeout) || errors.Is(err, ErrDriverUnavailable) ||
+		errors.Is(err, ErrStaleDriverGeneration) {
+		return
 	}
+	if (errors.Is(err, ebuserrors.ErrInvalidPayload) || errors.Is(err, ebuserrors.ErrAdapterReset)) &&
+		!errors.Is(err, ebuserrors.ErrTransportClosed) {
+		return
+	}
+	t.reportFailure(err)
 }
 
 func (t *failureReportingTransport) reportFailure(err error) {

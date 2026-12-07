@@ -260,6 +260,80 @@ func TestPassiveFailureReportContextlessRead(t *testing.T) {
 	}
 }
 
+func TestPassiveFailureReportRecoversENHReads(t *testing.T) {
+	desynced := newSSTConn(sstChunk{data: []byte{0x85}})
+	dial, reconnected := sstDialINIT()
+	reset := sstReset(0x00)
+	for _, test := range []struct {
+		name      string
+		raw       *ENHTransport
+		recovered *sstConn
+		read      func(RawTransport) error
+		wantErr   error
+	}{
+		{"parser desync", NewENHTransport(desynced, 0, 0), desynced, func(raw RawTransport) error {
+			_, err := raw.(StreamEventReader).ReadEvent()
+			return err
+		}, ebuserrors.ErrInvalidPayload},
+		{"adapter reset", NewENHTransport(newSSTConn(sstChunk{data: reset[:]}), 0, 0, WithDialFunc(dial)), reconnected, func(raw RawTransport) error {
+			_, err := raw.ReadByte()
+			return err
+		}, ebuserrors.ErrAdapterReset},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Cleanup(func() { _ = test.raw.Close() })
+			var calls int
+			var trigger LossTrigger
+			var reported error
+			wrapped := WithPassiveFailureReport(test.raw, func(got LossTrigger, err error) {
+				calls++
+				trigger, reported = got, err
+			})
+			if err := test.read(wrapped); !errors.Is(err, test.wantErr) {
+				t.Fatalf("read error = %v, want %v", err, test.wantErr)
+			}
+			if calls != 0 {
+				t.Errorf("recoverable read produced %d reports, want none", calls)
+			}
+			test.recovered.push(sstChunk{data: []byte{0x42}})
+			if value, err := wrapped.ReadByte(); value != 0x42 || err != nil {
+				t.Fatalf("read after recovery = (%x, %v), want (42, nil)", value, err)
+			}
+			test.recovered.push(sstChunk{err: io.EOF})
+			if err := test.read(wrapped); !errors.Is(err, ebuserrors.ErrTransportClosed) || calls != 1 || trigger != LossTriggerTransportClosed || reported != err {
+				t.Errorf("terminal read = %v, reports = %d, last report = (%q, %v), want one transport_closed report with the read error", err, calls, trigger, reported)
+			}
+			test.recovered.push(sstChunk{err: io.EOF})
+			if err := test.read(wrapped); !errors.Is(err, ebuserrors.ErrTransportClosed) || calls != 1 {
+				t.Errorf("later terminal read = %v, reports = %d, want closed error and one total report", err, calls)
+			}
+		})
+	}
+}
+
+func TestPassiveFailureReportReportsJoinedClose(t *testing.T) {
+	for _, test := range []struct {
+		cause error
+		want  LossTrigger
+	}{
+		{ebuserrors.ErrInvalidPayload, LossTriggerTransportClosed},
+		{ebuserrors.ErrAdapterReset, LossTriggerAdapterConnectionLost},
+	} {
+		cause := errors.Join(ebuserrors.ErrTransportClosed, test.cause)
+		raw := &failureReportRaw{cause}
+		var trigger LossTrigger
+		wrapped := WithPassiveFailureReport(raw, func(got LossTrigger, err error) {
+			trigger = got
+			if err != cause {
+				t.Errorf("reported %v, want the original error %v", err, cause)
+			}
+		})
+		if _, err := wrapped.ReadByte(); err != cause || trigger != test.want {
+			t.Errorf("read error = %v, trigger = %q, want original error and %q", err, trigger, test.want)
+		}
+	}
+}
+
 type failureReportArbitrating struct {
 	*failureReportStream
 	initiator byte
