@@ -70,6 +70,20 @@ func TestOpenFailureClassIsClosed(t *testing.T) {
 }
 
 func TestOpenFailureCauseNamesNoEndpoint(t *testing.T) {
+	t.Run("TCP address without a port", func(t *testing.T) {
+		_, _, err := engine.OpenTransport(context.Background(), engine.Config{
+			TransportConfig: engine.TransportConfig{Network: "tcp", Address: "adapter.invalid"},
+		})
+		var addrErr *net.AddrError
+		if !errors.As(err, &addrErr) {
+			t.Fatalf("OpenTransport() error = %v, want a wrapped *net.AddrError", err)
+		}
+		const want = "missing port in address"
+		if got := engine.OpenFailureCause(err); got != want {
+			t.Errorf("OpenFailureCause() = %q, want %q", got, want)
+		}
+	})
+
 	addr := &net.TCPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 9999}
 	refused := &net.OpError{
 		Op: "dial", Net: "tcp", Addr: addr,

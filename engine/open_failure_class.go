@@ -95,10 +95,16 @@ func OpenFailureCause(err error) string {
 		text = sysErr.Error()
 	case errors.As(err, &dnsErr):
 		text = "lookup: " + dnsErr.Err
-	case errors.As(err, &opErr) && opErr.Err != nil:
-		text = innermostOpenFailure(opErr.Err).Error()
 	default:
-		text = innermostOpenFailure(err).Error()
+		if errors.As(err, &opErr) && opErr.Err != nil {
+			err = opErr.Err
+		}
+		cause := innermostOpenFailure(err)
+		if addrErr, ok := cause.(*net.AddrError); ok {
+			text = addrErr.Err
+		} else {
+			text = cause.Error()
+		}
 	}
 	text = openFailureEndpointLike.ReplaceAllString(text, "<redacted>")
 	text = strings.Join(strings.Fields(text), " ")
