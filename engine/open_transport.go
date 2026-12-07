@@ -6,7 +6,6 @@ import (
 	"log"
 	"time"
 
-	ebuserrors "github.com/Project-Helianthus/helianthus-ebusgo/errors"
 	"github.com/Project-Helianthus/helianthus-ebusgo/transport"
 )
 
@@ -25,18 +24,11 @@ func OpenTransport(ctx context.Context, cfg Config) (transport.RawTransport, fun
 		ctx = context.Background()
 	}
 
-	config := cfg.TransportConfig
-	config, err := normalizeTransportConfig(config)
+	config, err := ValidateTransportSettings(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
 	config = clampEbusdTCPTimeouts(config, cfg.ScanRequestTimeout)
-	if config.Network == "" {
-		return nil, nil, fmt.Errorf("gateway transport missing network: %w", ebuserrors.ErrInvalidPayload)
-	}
-	if config.Address == "" {
-		return nil, nil, fmt.Errorf("gateway transport missing address: %w", ebuserrors.ErrInvalidPayload)
-	}
 
 	dial := config.Dial
 	if dial == nil {
@@ -55,6 +47,12 @@ func OpenTransport(ctx context.Context, cfg Config) (transport.RawTransport, fun
 	}
 	if err := initTransportIfSupported(transportLayer); err != nil {
 		_ = conn.Close()
+		if config.Protocol == TransportENH || config.Protocol == TransportENS {
+			err = &HandshakeFailure{
+				Cause:   err,
+				Outcome: HandshakeOutcome{Attempts: 1, Payloads: []string{handshakePayloadClass(err)}},
+			}
+		}
 		return nil, nil, err
 	}
 

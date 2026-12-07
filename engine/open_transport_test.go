@@ -143,16 +143,16 @@ func checkOpenTransportEndpoint(t *testing.T, tc openTransportEndpoint) {
 		return conn, nil
 	}
 	tr, closeFn, err := OpenTransport(ctx, Config{TransportConfig: tc.config})
-	if !dialed {
-		t.Fatal("dial was not called")
-	}
 	if want == nil {
 		wantErr := fmt.Sprintf("gateway transport unsupported protocol %q: %v", tc.protocol, ebuserrors.ErrInvalidPayload)
 		checkOpenTransportError(t, tr, closeFn, err, wantErr, ebuserrors.ErrInvalidPayload)
-		if conn.closes != 1 {
-			t.Fatalf("connection closed %d times, want 1", conn.closes)
+		if dialed || conn.closes != 0 || OpenFailureClass(err) != "config_rejected" {
+			t.Fatalf("dialed = %t, closes = %d, class = %q; want no dial, no close, and config_rejected", dialed, conn.closes, OpenFailureClass(err))
 		}
 		return
+	}
+	if !dialed {
+		t.Fatal("dial was not called")
 	}
 	if err != nil || reflect.TypeOf(tr) != reflect.TypeOf(want) || closeFn == nil {
 		t.Fatalf("OpenTransport = (%T, %v, %v), want (%T, close function, nil)", tr, closeFn != nil, err, want)
@@ -181,8 +181,6 @@ func TestOpenTransportInvalidConfig(t *testing.T) {
 		{"serial URI with fragment", TransportConfig{Address: "enh://" + testSerialDevice + "#x"}, `gateway transport endpoint "enh:///dev/ttyUSB0#x" has a query or fragment on a serial device path`},
 		{"relative path URI", TransportConfig{Address: "ens://dev/ttyUSB0"}, `gateway transport endpoint "ens://dev/ttyUSB0" invalid tcp host:port: address dev: missing port in address`},
 		{"scheme nested in a URI", TransportConfig{Address: "adapter-direct://ens:" + testSerialDevice}, `gateway transport endpoint "adapter-direct://ens:/dev/ttyUSB0" invalid tcp host:port: port "" is not in numeric range 1..65535`},
-		{"missing network", TransportConfig{Address: "127.0.0.1:19001"}, ""},
-		{"missing address", TransportConfig{Network: "tcp"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.config.Dial = func(context.Context, string, string, time.Duration) (net.Conn, error) {
@@ -190,11 +188,40 @@ func TestOpenTransportInvalidConfig(t *testing.T) {
 				return nil, nil
 			}
 			want := fmt.Sprintf("invalid gateway transport endpoint: %v: %s", ebuserrors.ErrInvalidPayload, tc.reason)
-			if tc.reason == "" {
-				want = fmt.Sprintf("gateway transport %s: %v", tc.name, ebuserrors.ErrInvalidPayload)
-			}
 			tr, closeFn, err := OpenTransport(context.Background(), Config{TransportConfig: tc.config})
 			checkOpenTransportError(t, tr, closeFn, err, want, ebuserrors.ErrInvalidPayload)
+		})
+	}
+}
+
+func TestOpenTransportDefaultsOmittedEndpointFields(t *testing.T) {
+	defaults := DefaultConfig().TransportConfig
+	for _, tc := range []struct {
+		name, network, address string
+		config                 TransportConfig
+	}{
+		{"missing network", defaults.Network, "127.0.0.1:19001", TransportConfig{Address: "127.0.0.1:19001"}},
+		{"missing address", "tcp", defaults.Address, TransportConfig{Network: "tcp"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &openTransportConn{}
+			response := transport.EncodeENH(transport.ENHResResetted, 1)
+			conn.read.Write(response[:])
+			dials := 0
+			tc.config.Dial = func(_ context.Context, network, address string, _ time.Duration) (net.Conn, error) {
+				dials++
+				if network != tc.network || address != tc.address {
+					t.Fatalf("dial endpoint = %q/%q; want %q/%q", network, address, tc.network, tc.address)
+				}
+				return conn, nil
+			}
+			tr, closeFn, err := OpenTransport(context.Background(), Config{TransportConfig: tc.config})
+			if err != nil || tr == nil || closeFn == nil || dials != 1 {
+				t.Fatalf("OpenTransport = (%T, %t, %v), dials = %d; want open transport and one dial", tr, closeFn != nil, err, dials)
+			}
+			if err := closeFn(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
@@ -204,19 +231,20 @@ func TestOpenTransportConnectionFailures(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		protocol TransportProtocol
+		network  string
 		dialErr  error
 		wantErr  string
 		cause    error
 		closes   int
 	}{
-		{"dial", TransportENH, dialErr, "gateway transport dial failed: synthetic dial failure", dialErr, 0},
-		{"framing", TransportUDPPlain, nil, "gateway transport \"udp-plain\" requires udp connection: " + ebuserrors.ErrInvalidPayload.Error(), ebuserrors.ErrInvalidPayload, 1},
-		{"initialization", TransportENH, nil, "gateway transport init failed: " + ebuserrors.ErrInvalidPayload.Error(), ebuserrors.ErrInvalidPayload, 1},
+		{"dial", TransportENH, "tcp", dialErr, "gateway transport dial failed: synthetic dial failure", dialErr, 0},
+		{"framing", TransportUDPPlain, "udp", nil, "gateway transport \"udp-plain\" requires udp connection: " + ebuserrors.ErrInvalidPayload.Error(), ebuserrors.ErrInvalidPayload, 1},
+		{"initialization", TransportENH, "tcp", nil, "gateway transport init failed: " + ebuserrors.ErrInvalidPayload.Error(), ebuserrors.ErrInvalidPayload, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := &openTransportConn{shortWrite: true}
 			cfg := Config{TransportConfig: TransportConfig{
-				Protocol: tc.protocol, Network: "tcp", Address: "127.0.0.1:19001",
+				Protocol: tc.protocol, Network: tc.network, Address: "127.0.0.1:19001",
 				Dial: func(ctx context.Context, _ string, _ string, _ time.Duration) (net.Conn, error) {
 					if ctx != context.Background() {
 						t.Fatalf("nil context passed to OpenTransport produced %v, want background context", ctx)
