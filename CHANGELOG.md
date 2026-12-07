@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `engine.OpenTransport` so drivers can open and initialize an active
+  eBUS transport from an instance's transport settings.
+
 - Add `engine.PassiveTransportSupported` and
   `engine.PassiveTransportUnavailableReason` so hosts and drivers can check
   whether a transport configuration supports passive observation.

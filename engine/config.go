@@ -43,6 +43,7 @@ type Config struct {
 	PassiveTransport         transport.RawTransport // pre-configured passive transport (adapter-direct mode)
 	TransportConfig          TransportConfig
 	BusConfig                protocol.BusConfig
+	ScanRequestTimeout       time.Duration
 	LocalAddressSnapshotter  LocalBusAddressSnapshotter
 	WatchObserver            WatchObserver
 	ObserveFirstEnabled      bool
@@ -80,6 +81,7 @@ func DefaultConfig() Config {
 			DialTimeout:  5 * time.Second,
 		},
 		BusConfig:                              protocol.DefaultBusConfig(),
+		ScanRequestTimeout:                     400 * time.Millisecond,
 		PassiveAbsenceThreshold:                10 * time.Second,
 		PassiveTransactionWatchdog:             1 * time.Second,
 		PassiveReconnectInitialDelay:           1 * time.Second,
@@ -102,6 +104,9 @@ func DefaultConfig() Config {
 func applyDefaults(cfg Config) Config {
 	if cfg.BusConfig == (protocol.BusConfig{}) {
 		cfg.BusConfig = protocol.DefaultBusConfig()
+	}
+	if cfg.ScanRequestTimeout == 0 {
+		cfg.ScanRequestTimeout = 150 * time.Millisecond
 	}
 	if cfg.PassiveAbsenceThreshold <= 0 {
 		cfg.PassiveAbsenceThreshold = 10 * time.Second
