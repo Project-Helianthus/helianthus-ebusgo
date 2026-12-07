@@ -225,10 +225,15 @@ func NewBusObservabilityStore(cfg Config) *BusObservabilityStore {
 	if buf, err := NewEvidenceBuffer(128, cfg.EvidenceBaselineTopologySeed); err == nil {
 		store.evidence = buf
 	}
-	if reason := PassiveTransportUnavailableReason(cfg); reason != "" {
-		store.passive.unavailableReason = reason
-	}
+	store.passive.unavailableReason = observabilityPassiveUnavailableReason(cfg)
 	return store
+}
+
+func observabilityPassiveUnavailableReason(cfg Config) string {
+	if cfg.PassiveTransport != nil {
+		return ""
+	}
+	return PassiveTransportUnavailableReason(cfg)
 }
 
 // EvidenceBuffer returns the runtime passive-evidence buffer used by the
@@ -298,7 +303,7 @@ func (store *BusObservabilityStore) OnBusEvent(event protocol.BusEvent) error {
 	mutated := false
 	switch event.Kind {
 	case protocol.BusEventAttemptComplete:
-		store.recordActiveFrameLocked(event)
+		store.recordActiveFrameLocked(event, "success")
 		mutated = true
 	case protocol.BusEventTimeout, protocol.BusEventNACK, protocol.BusEventCRCMismatch, protocol.BusEventEchoMismatch:
 		store.recordActiveErrorLocked(event, escapePairTotal, escapePairKnown)
@@ -610,13 +615,26 @@ func (store *BusObservabilityStore) activeArbitrationHoldReason() string {
 	return provider()
 }
 
-func (store *BusObservabilityStore) recordActiveFrameLocked(event protocol.BusEvent) {
+func (store *BusObservabilityStore) recordActiveFrameLocked(event protocol.BusEvent, outcome string) {
 	if !event.HasRequest {
+		return
+	}
+	// An outcome re-emit has no NACK symbol. A CRC event with a response
+	// describes the same rejected response already carried by its NACK.
+	if (event.Kind == protocol.BusEventNACK && event.Byte != protocol.SymbolNack) ||
+		(event.Kind == protocol.BusEventCRCMismatch && event.HasResponse) {
 		return
 	}
 	local := store.localAddressSnapshotLocked()
 	frameType := classifyActiveFrameType(event.Request, local)
 	family := classifyFamily(event.Request)
+	responseSeries := frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "response"}
+	// A response NACK books the rejected response bytes. The request is
+	// counted when the retransmitted response succeeds or the attempt fails.
+	if event.Kind == protocol.BusEventNACK && event.HasResponse {
+		store.incrementFrameBytesLocked(responseSeries, responseWireLen(event.Response))
+		return
+	}
 	sourceBucket := store.normalizeAddressLocked(event.Request.Source)
 	targetBucket := store.normalizeAddressLocked(event.Request.Target)
 
@@ -627,15 +645,15 @@ func (store *BusObservabilityStore) recordActiveFrameLocked(event protocol.BusEv
 		Family:    family,
 		FrameType: frameType,
 	})
-	store.frameBytes[frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "request"}] += float64Frame(frameWireLen(event.Request))
+	store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "request"}, frameWireLen(event.Request))
 	if event.HasResponse {
-		store.frameBytes[frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "response"}] += float64Frame(responseWireLen(event.Response))
+		store.incrementFrameBytesLocked(responseSeries, responseWireLen(event.Response))
 	}
 	store.pushRecentLocked(BusMessageRecord{
 		Scope:       "active",
 		Family:      family,
 		FrameType:   frameType,
-		Outcome:     "success",
+		Outcome:     outcome,
 		ObservedAt:  store.now(),
 		Source:      event.Request.Source,
 		Target:      event.Request.Target,
@@ -663,41 +681,8 @@ func (store *BusObservabilityStore) recordActiveErrorLocked(event protocol.BusEv
 		if subclass != "" {
 			store.echoMismatchSubclasses[echoMismatchSubclassKey{Subclass: subclass}]++
 		}
+		store.recordActiveFrameLocked(event, class)
 	}
-	if !counted || !event.HasRequest {
-		// A suppressed re-emit is the same attempt already booked.
-		return
-	}
-	family := classifyFamily(event.Request)
-	frameType := classifyActiveFrameType(event.Request, store.localAddressSnapshotLocked())
-	// Count a failed attempt alongside successful attempts because it reached the wire.
-	store.incrementFrameLocked(frameSeriesKey{
-		Scope:     "active",
-		Source:    store.normalizeAddressLocked(event.Request.Source),
-		Target:    store.normalizeAddressLocked(event.Request.Target),
-		Family:    family,
-		FrameType: frameType,
-	})
-	store.frameBytes[frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "request"}] += float64Frame(frameWireLen(event.Request))
-	if event.HasResponse {
-		// Partial-response failures (e.g. CRC mismatch on the
-		// response) still carry response bytes that were on the
-		// wire; book them so request+response bytes sum on
-		// active-scope failure rows just as they do on the
-		// passive abandoned-event row.
-		store.frameBytes[frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "response"}] += float64Frame(responseWireLen(event.Response))
-	}
-	store.pushRecentLocked(BusMessageRecord{
-		Scope:       "active",
-		Family:      family,
-		FrameType:   frameType,
-		Outcome:     class,
-		ObservedAt:  store.now(),
-		Source:      event.Request.Source,
-		Target:      event.Request.Target,
-		RequestLen:  frameWireLen(event.Request),
-		ResponseLen: responseLen(event),
-	})
 }
 
 func (store *BusObservabilityStore) recordPassiveFrameLocked(event PassiveClassifiedEvent) {
@@ -722,9 +707,9 @@ func (store *BusObservabilityStore) recordPassiveFrameLocked(event PassiveClassi
 		Family:    family,
 		FrameType: frameType,
 	})
-	store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}] += float64Frame(frameWireLen(event.Request))
+	store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}, frameWireLen(event.Request))
 	if event.HasResponse {
-		store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}] += float64Frame(responseWireLen(event.Response))
+		store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}, responseWireLen(event.Response))
 	}
 	store.pushRecentLocked(BusMessageRecord{
 		Scope:       "passive",
@@ -789,9 +774,9 @@ func (store *BusObservabilityStore) recordPassiveAbandonedLocked(event PassiveCl
 			Family:    family,
 			FrameType: frameType,
 		})
-		store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}] += float64Frame(frameWireLen(event.Request))
+		store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}, frameWireLen(event.Request))
 		if event.HasResponse {
-			store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}] += float64Frame(responseWireLen(event.Response))
+			store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}, responseWireLen(event.Response))
 		}
 		store.pushRecentLocked(BusMessageRecord{
 			Scope:       "passive",
@@ -898,7 +883,7 @@ func (store *BusObservabilityStore) recordPeriodicityLocked(event PassiveClassif
 		Secondary:    event.Request.Secondary,
 	}
 	entry, ok := store.periodicity[key]
-	if !ok {
+	if !ok || entry.LastSeen.Before(event.ObservedAt.Add(-store.cfg.ObserveFirstPeriodicityStaleTTL)) {
 		store.evictStalePeriodicityLocked(event.ObservedAt)
 		if len(store.periodicity) >= store.cfg.ObserveFirstPeriodicityCapacity {
 			if !store.evictLRUPeriodicityLocked() {
@@ -944,27 +929,31 @@ func (store *BusObservabilityStore) exportedPeriodicityEntryLocked(entry *BusPer
 }
 
 func (store *BusObservabilityStore) incrementFrameLocked(key frameSeriesKey) {
-	if _, ok := store.frames[key]; ok {
-		store.frames[key]++
+	if _, ok := store.frames[key]; !ok && (len(store.frames) >= observeFirstFramesHardCap || store.seriesBudgetExhaustedLocked()) {
+		store.seriesBudgetOverflowTotal++
 		return
 	}
-	totalSeries := len(store.frames) + len(store.errors) + len(store.frameBytes)
-	if len(store.frames) >= observeFirstFramesHardCap || totalSeries >= store.cfg.ObserveFirstSeriesBudget {
-		store.seriesBudgetOverflowTotal++
-	}
-	store.frames[key] = 1
+	store.frames[key]++
 }
 
 func (store *BusObservabilityStore) incrementErrorLocked(key errorSeriesKey) {
-	if _, ok := store.errors[key]; ok {
-		store.errors[key]++
+	if _, ok := store.errors[key]; !ok && (len(store.errors) >= observeFirstErrorsHardCap || store.seriesBudgetExhaustedLocked()) {
+		store.seriesBudgetOverflowTotal++
 		return
 	}
-	totalSeries := len(store.frames) + len(store.errors) + len(store.frameBytes)
-	if len(store.errors) >= observeFirstErrorsHardCap || totalSeries >= store.cfg.ObserveFirstSeriesBudget {
-		store.seriesBudgetOverflowTotal++
-	}
 	store.errors[key]++
+}
+
+func (store *BusObservabilityStore) incrementFrameBytesLocked(key frameBytesSeriesKey, size int) {
+	if _, ok := store.frameBytes[key]; !ok && store.seriesBudgetExhaustedLocked() {
+		store.seriesBudgetOverflowTotal++
+		return
+	}
+	store.frameBytes[key] += float64Frame(size)
+}
+
+func (store *BusObservabilityStore) seriesBudgetExhaustedLocked() bool {
+	return len(store.frames)+len(store.errors)+len(store.frameBytes) >= store.cfg.ObserveFirstSeriesBudget
 }
 
 func (store *BusObservabilityStore) pushRecentLocked(record BusMessageRecord) {
@@ -1068,7 +1057,7 @@ func (store *BusObservabilityStore) refreshPassiveStateLocked(now time.Time, tap
 		}
 		return
 	}
-	if reason := PassiveTransportUnavailableReason(store.cfg); reason != "" {
+	if reason := observabilityPassiveUnavailableReason(store.cfg); reason != "" {
 		stateChanged := store.passive.state != "unavailable"
 		store.setPassiveStateLocked(now, "unavailable")
 		metadataChanged := false
