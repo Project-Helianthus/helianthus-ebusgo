@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add bounded discovery, identification exchange and protocol specimen stores
+  to the eBUS engine, with optional collaborator decisions for strong discovery
+  evidence and implemented traffic families.
+
 - Reuse already published eBUS engine and adapter multiplexer metrics when a
   host publishes the same names and types first.
 
