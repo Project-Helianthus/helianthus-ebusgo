@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let hosts receive a transport's first terminal failure through
+  `transport.WithFailureReport` and `transport.WithPassiveFailureReport`.
+
 - Validate eBUS transport settings before dialing and preserve the INIT attempt
   details on handshake failures. The engine and adapter-direct openers use the
   same endpoint normalization.
