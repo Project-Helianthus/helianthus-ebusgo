@@ -14,6 +14,12 @@ const (
 	ObserveFirstExternalWritePolicyRecordAndInvalidate ObserveFirstExternalWritePolicy = "record_and_invalidate"
 )
 
+var observeFirstExternalWritePolicies = []ObserveFirstExternalWritePolicy{
+	ObserveFirstExternalWritePolicyInvalidateOnly,
+	ObserveFirstExternalWritePolicyRecordOnly,
+	ObserveFirstExternalWritePolicyRecordAndInvalidate,
+}
+
 type ObserveFirstFeatureFlagNormalizationReason string
 
 const (

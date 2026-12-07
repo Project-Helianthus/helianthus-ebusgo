@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add Prometheus text rendering and an HTTP handler for eBUS engine metrics.
+
 - Add an eBUS engine store for active and passive bus observations. Hosts can
   read the bus summary, recent messages, frame periodicity, protocol specimens,
   discovery evidence and passive warm-up status.
