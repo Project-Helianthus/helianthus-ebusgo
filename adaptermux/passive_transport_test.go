@@ -374,3 +374,143 @@ func TestDeliver_ResetUnblocksViaDone(t *testing.T) {
 		t.Fatal("deliver(Reset) did not unblock after Close()")
 	}
 }
+
+func TestNewPassiveStream_ReadsDeliveredEvents(t *testing.T) {
+	stream, deliver := NewPassiveStream()
+	defer closeOrLog(t, stream, "stream")
+
+	reader, ok := stream.(transport.StreamEventReader)
+	if !ok {
+		t.Fatal("passive stream does not implement transport.StreamEventReader")
+	}
+	events := []transport.StreamEvent{
+		{Kind: transport.StreamEventByte, Byte: 0xAA},
+		{Kind: transport.StreamEventReset},
+		{Kind: transport.StreamEventByte, Byte: 0xAA, WasEscaped: true},
+		{Kind: transport.StreamEventByte, Byte: 0x42},
+	}
+	for _, ev := range events {
+		deliver(ev)
+	}
+	for i, want := range events {
+		got, err := reader.ReadEvent()
+		if err != nil || got != want {
+			t.Fatalf("ReadEvent[%d] = (%+v, %v), want (%+v, nil)", i, got, err, want)
+		}
+	}
+
+	deliver(events[2])
+	deliver(events[1])
+	if got, err := stream.ReadByte(); err != nil || got != 0xAA {
+		t.Fatalf("ReadByte() = (0x%02X, %v), want (0xAA, nil)", got, err)
+	}
+	if got, err := stream.ReadByte(); got != 0 || err == nil || err.Error() != "adaptermux: passive transport reset" {
+		t.Fatalf("ReadByte() = (0x%02X, %v), want (0, passive transport reset)", got, err)
+	}
+}
+
+func TestNewPassiveStream_ByteOverflow(t *testing.T) {
+	// Data distinguishes the queued reset from a synthesized overflow
+	// marker. It has no stream meaning on a reset.
+	queuedReset := transport.StreamEvent{Kind: transport.StreamEventReset, Data: 1}
+	tests := []struct {
+		name  string
+		first transport.StreamEvent
+		last  transport.StreamEvent
+	}{
+		{
+			name:  "evicted byte produces a reset marker",
+			first: transport.StreamEvent{Kind: transport.StreamEventByte, Byte: 0x01},
+			last:  transport.StreamEvent{Kind: transport.StreamEventReset},
+		},
+		{
+			name:  "queued reset survives",
+			first: queuedReset,
+			last:  queuedReset,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stream, deliver := NewPassiveStream()
+			defer closeOrLog(t, stream, "stream")
+
+			symbol := transport.StreamEvent{Kind: transport.StreamEventByte, Byte: 0x02}
+			deliver(tt.first)
+			for i := 1; i < passiveTransportBuffer; i++ {
+				deliver(symbol)
+			}
+			deliver(transport.StreamEvent{Kind: transport.StreamEventByte, Byte: 0x03})
+
+			reader := stream.(*passiveTransport)
+			if got := len(reader.events); got != passiveTransportBuffer {
+				t.Fatalf("buffered events = %d, want %d", got, passiveTransportBuffer)
+			}
+			for i := 0; i < passiveTransportBuffer; i++ {
+				want := symbol
+				if i == passiveTransportBuffer-1 {
+					want = tt.last
+				}
+				got, err := reader.ReadEvent()
+				if err != nil || got != want {
+					t.Fatalf("ReadEvent[%d] = (%+v, %v), want (%+v, nil)", i, got, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestNewPassiveStream_ResetDeliveryIsBounded(t *testing.T) {
+	stream, deliver := NewPassiveStream()
+	defer closeOrLog(t, stream, "stream")
+
+	symbol := transport.StreamEvent{Kind: transport.StreamEventByte, Byte: 0x01}
+	for i := 0; i < passiveTransportBuffer; i++ {
+		deliver(symbol)
+	}
+	delivered := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		deliver(transport.StreamEvent{Kind: transport.StreamEventReset})
+		delivered <- time.Since(start)
+	}()
+
+	select {
+	case elapsed := <-delivered:
+		if elapsed < 100*time.Millisecond {
+			t.Fatalf("reset delivery returned after %v, want the 100ms wait on a full buffer", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("reset delivery did not return after the full-buffer timeout")
+	}
+
+	reader := stream.(*passiveTransport)
+	if got := len(reader.events); got != passiveTransportBuffer {
+		t.Fatalf("buffered events = %d, want %d", got, passiveTransportBuffer)
+	}
+	for i := 0; i < passiveTransportBuffer; i++ {
+		got, err := reader.ReadEvent()
+		if err != nil || got != symbol {
+			t.Fatalf("ReadEvent[%d] = (%+v, %v), want (%+v, nil)", i, got, err, symbol)
+		}
+	}
+}
+
+func TestNewPassiveStream_Close(t *testing.T) {
+	stream, deliver := NewPassiveStream()
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close() = %v, want nil", err)
+	}
+
+	deliver(transport.StreamEvent{Kind: transport.StreamEventByte, Byte: 0x42})
+	deliver(transport.StreamEvent{Kind: transport.StreamEventReset})
+	reader := stream.(*passiveTransport)
+	if got := len(reader.events); got != 0 {
+		t.Fatalf("buffered events after Close() and deliver = %d, want 0", got)
+	}
+	if _, err := reader.ReadEvent(); err == nil || err.Error() != "adaptermux: passive transport closed" {
+		t.Fatalf("ReadEvent() after Close() = %v, want passive transport closed", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("second Close() = %v, want nil", err)
+	}
+}
