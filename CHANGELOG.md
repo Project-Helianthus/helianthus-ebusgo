@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Report the first terminal adapter or proxy listener loss from
+  `adaptermux.OpenAdapterDirect`. Hosts can check live proxy readiness and
+  fence the generation before closing it.
+
 - Let hosts receive the first error indicating a closed transport through
   `transport.WithFailureReport`, or the first eligible passive read error
   through `transport.WithPassiveFailureReport`.
