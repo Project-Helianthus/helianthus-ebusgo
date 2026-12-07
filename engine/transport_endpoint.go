@@ -124,6 +124,12 @@ func isAdapterDirectTransportProtocol(protocol TransportProtocol) bool {
 	return protocol == TransportAdapterDirect || protocol == transportAdapterDirectENS
 }
 
+// CanonicalTransportProtocol trims whitespace, lowercases the protocol name,
+// and maps the ebusd alias to ebusd-tcp.
+func CanonicalTransportProtocol(protocol TransportProtocol) TransportProtocol {
+	return canonicalTransportProtocol(protocol)
+}
+
 func canonicalTransportProtocol(protocol TransportProtocol) TransportProtocol {
 	switch normalized := TransportProtocol(strings.ToLower(strings.TrimSpace(string(protocol)))); normalized {
 	case TransportProtocol("ebusd"):
