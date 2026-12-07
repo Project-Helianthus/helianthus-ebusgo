@@ -30,13 +30,13 @@ const (
 )
 
 var (
-	observeFirstDedupState                        = expvar.NewString("observe_first_dedup_state")
-	observeFirstDedupEpoch                        = expvar.NewInt("observe_first_dedup_epoch")
-	observeFirstDedupEpochResetTotal              = expvar.NewInt("observe_first_dedup_epoch_reset_total")
-	observeFirstDedupPendingFlushTotal            = expvar.NewMap("observe_first_dedup_pending_flush_total")
-	observeFirstDedupAdjudicationsTotal           = expvar.NewMap("observe_first_dedup_adjudications_total")
-	observeFirstDedupDegradedTransitionsTotal     = expvar.NewMap("observe_first_dedup_degraded_transitions_total")
-	observeFirstDedupLocalParticipantInboundTotal = expvar.NewInt("observe_first_dedup_local_participant_inbound_total")
+	observeFirstDedupState                        = expvarString("observe_first_dedup_state")
+	observeFirstDedupEpoch                        = expvarInt("observe_first_dedup_epoch")
+	observeFirstDedupEpochResetTotal              = expvarInt("observe_first_dedup_epoch_reset_total")
+	observeFirstDedupPendingFlushTotal            = expvarMap("observe_first_dedup_pending_flush_total")
+	observeFirstDedupAdjudicationsTotal           = expvarMap("observe_first_dedup_adjudications_total")
+	observeFirstDedupDegradedTransitionsTotal     = expvarMap("observe_first_dedup_degraded_transitions_total")
+	observeFirstDedupLocalParticipantInboundTotal = expvarInt("observe_first_dedup_local_participant_inbound_total")
 )
 
 type DedupTransactionClass string

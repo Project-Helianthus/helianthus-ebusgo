@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reuse already published eBUS engine and adapter multiplexer metrics when a
+  host publishes the same names and types first.
+
 - Add `adaptermux.OpenAdapterDirect` so drivers can open an adapter-direct
   transport with its multiplexer, optional ENH proxy listener and classifier
   from an instance's settings.
