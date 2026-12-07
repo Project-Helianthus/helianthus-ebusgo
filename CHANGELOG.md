@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Let adapter-direct drivers share an `adaptermux.Carry` across transport
+  generations to keep lifetime transaction diagnostics, the V8 shadow total
+  and out-of-step memory across rebuilds.
+
 - Report the first terminal adapter or proxy listener loss from
   `adaptermux.OpenAdapterDirect`. Hosts can check live proxy readiness and
   fence the generation before closing it.

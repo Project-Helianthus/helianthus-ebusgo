@@ -55,6 +55,10 @@ type AdapterDirectSettings struct {
 	BlackholeThreshold time.Duration
 	Logger             *log.Logger
 
+	// Carry keeps lifetime diagnostics and supplies the shared step memory
+	// when set, taking precedence over AdapterStepMemory.
+	Carry *Carry
+
 	// OnConnectionLost receives the first terminal loss ("adapter_connection_lost"
 	// or "proxy_listener_failed"). It must not block or call back into the mux
 	// or listener. The returned mux also exposes the loss through Lost.
@@ -152,6 +156,10 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 	trace := &handshakeTrace{}
 	muxCfg.Logger = trace.logger(settings.Logger)
 	defer func() { openErr = trace.finish(openErr) }()
+	carry := settings.Carry
+	if carry != nil {
+		muxCfg.AdapterStepMemory = carry.StepMemory()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	health := &generationHealth{
 		cancel:           cancel,
@@ -173,6 +181,7 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 
 	var closeOnce sync.Once
 	var closeErr error
+	var opened bool
 	closer := func() error {
 		closeOnce.Do(func() {
 			defer cancel()
@@ -185,6 +194,9 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 				_ = passive.Close()
 			}
 			closeErr = mux.Close()
+			if opened {
+				carry.Retire(mux)
+			}
 		})
 		return closeErr
 	}
@@ -220,6 +232,7 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 	if passive != nil {
 		settings.PassiveTransport = passive
 	}
+	opened = true
 	return mux.ActiveTransport(), mux, closer, nil
 }
 
