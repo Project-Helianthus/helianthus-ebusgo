@@ -225,15 +225,8 @@ func NewBusObservabilityStore(cfg Config) *BusObservabilityStore {
 	if buf, err := NewEvidenceBuffer(128, cfg.EvidenceBaselineTopologySeed); err == nil {
 		store.evidence = buf
 	}
-	store.passive.unavailableReason = observabilityPassiveUnavailableReason(cfg)
+	store.passive.unavailableReason = PassiveTransportUnavailableReason(cfg)
 	return store
-}
-
-func observabilityPassiveUnavailableReason(cfg Config) string {
-	if cfg.PassiveTransport != nil {
-		return ""
-	}
-	return PassiveTransportUnavailableReason(cfg)
 }
 
 // EvidenceBuffer returns the runtime passive-evidence buffer used by the
@@ -619,22 +612,9 @@ func (store *BusObservabilityStore) recordActiveFrameLocked(event protocol.BusEv
 	if !event.HasRequest {
 		return
 	}
-	// An outcome re-emit has no NACK symbol. A CRC event with a response
-	// describes the same rejected response already carried by its NACK.
-	if (event.Kind == protocol.BusEventNACK && event.Byte != protocol.SymbolNack) ||
-		(event.Kind == protocol.BusEventCRCMismatch && event.HasResponse) {
-		return
-	}
 	local := store.localAddressSnapshotLocked()
 	frameType := classifyActiveFrameType(event.Request, local)
 	family := classifyFamily(event.Request)
-	responseSeries := frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "response"}
-	// A response NACK books the rejected response bytes. The request is
-	// counted when the retransmitted response succeeds or the attempt fails.
-	if event.Kind == protocol.BusEventNACK && event.HasResponse {
-		store.incrementFrameBytesLocked(responseSeries, responseWireLen(event.Response))
-		return
-	}
 	sourceBucket := store.normalizeAddressLocked(event.Request.Source)
 	targetBucket := store.normalizeAddressLocked(event.Request.Target)
 
@@ -645,9 +625,9 @@ func (store *BusObservabilityStore) recordActiveFrameLocked(event protocol.BusEv
 		Family:    family,
 		FrameType: frameType,
 	})
-	store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "request"}, frameWireLen(event.Request))
+	store.frameBytes[frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "request"}] += float64Frame(frameWireLen(event.Request))
 	if event.HasResponse {
-		store.incrementFrameBytesLocked(responseSeries, responseWireLen(event.Response))
+		store.frameBytes[frameBytesSeriesKey{Scope: "active", Family: family, FrameType: frameType, Part: "response"}] += float64Frame(responseWireLen(event.Response))
 	}
 	store.pushRecentLocked(BusMessageRecord{
 		Scope:       "active",
@@ -707,9 +687,9 @@ func (store *BusObservabilityStore) recordPassiveFrameLocked(event PassiveClassi
 		Family:    family,
 		FrameType: frameType,
 	})
-	store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}, frameWireLen(event.Request))
+	store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}] += float64Frame(frameWireLen(event.Request))
 	if event.HasResponse {
-		store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}, responseWireLen(event.Response))
+		store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}] += float64Frame(responseWireLen(event.Response))
 	}
 	store.pushRecentLocked(BusMessageRecord{
 		Scope:       "passive",
@@ -774,9 +754,9 @@ func (store *BusObservabilityStore) recordPassiveAbandonedLocked(event PassiveCl
 			Family:    family,
 			FrameType: frameType,
 		})
-		store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}, frameWireLen(event.Request))
+		store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "request"}] += float64Frame(frameWireLen(event.Request))
 		if event.HasResponse {
-			store.incrementFrameBytesLocked(frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}, responseWireLen(event.Response))
+			store.frameBytes[frameBytesSeriesKey{Scope: "passive", Family: family, FrameType: frameType, Part: "response"}] += float64Frame(responseWireLen(event.Response))
 		}
 		store.pushRecentLocked(BusMessageRecord{
 			Scope:       "passive",
@@ -883,7 +863,7 @@ func (store *BusObservabilityStore) recordPeriodicityLocked(event PassiveClassif
 		Secondary:    event.Request.Secondary,
 	}
 	entry, ok := store.periodicity[key]
-	if !ok || entry.LastSeen.Before(event.ObservedAt.Add(-store.cfg.ObserveFirstPeriodicityStaleTTL)) {
+	if !ok {
 		store.evictStalePeriodicityLocked(event.ObservedAt)
 		if len(store.periodicity) >= store.cfg.ObserveFirstPeriodicityCapacity {
 			if !store.evictLRUPeriodicityLocked() {
@@ -931,7 +911,6 @@ func (store *BusObservabilityStore) exportedPeriodicityEntryLocked(entry *BusPer
 func (store *BusObservabilityStore) incrementFrameLocked(key frameSeriesKey) {
 	if _, ok := store.frames[key]; !ok && (len(store.frames) >= observeFirstFramesHardCap || store.seriesBudgetExhaustedLocked()) {
 		store.seriesBudgetOverflowTotal++
-		return
 	}
 	store.frames[key]++
 }
@@ -939,17 +918,8 @@ func (store *BusObservabilityStore) incrementFrameLocked(key frameSeriesKey) {
 func (store *BusObservabilityStore) incrementErrorLocked(key errorSeriesKey) {
 	if _, ok := store.errors[key]; !ok && (len(store.errors) >= observeFirstErrorsHardCap || store.seriesBudgetExhaustedLocked()) {
 		store.seriesBudgetOverflowTotal++
-		return
 	}
 	store.errors[key]++
-}
-
-func (store *BusObservabilityStore) incrementFrameBytesLocked(key frameBytesSeriesKey, size int) {
-	if _, ok := store.frameBytes[key]; !ok && store.seriesBudgetExhaustedLocked() {
-		store.seriesBudgetOverflowTotal++
-		return
-	}
-	store.frameBytes[key] += float64Frame(size)
 }
 
 func (store *BusObservabilityStore) seriesBudgetExhaustedLocked() bool {
@@ -1057,7 +1027,7 @@ func (store *BusObservabilityStore) refreshPassiveStateLocked(now time.Time, tap
 		}
 		return
 	}
-	if reason := observabilityPassiveUnavailableReason(store.cfg); reason != "" {
+	if reason := PassiveTransportUnavailableReason(store.cfg); reason != "" {
 		stateChanged := store.passive.state != "unavailable"
 		store.setPassiveStateLocked(now, "unavailable")
 		metadataChanged := false

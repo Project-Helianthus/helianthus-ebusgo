@@ -14,7 +14,7 @@ import (
 	"github.com/Project-Helianthus/helianthus-ebusgo/transport"
 )
 
-func TestBusObservabilityStoreEnforcesSeriesBudget(t *testing.T) {
+func TestBusObservabilityStoreRetainsSeriesOverBudget(t *testing.T) {
 	for _, path := range []string{"active", "passive", "abandoned"} {
 		t.Run(path, func(t *testing.T) {
 			cfg := DefaultConfig()
@@ -54,11 +54,17 @@ func TestBusObservabilityStoreEnforcesSeriesBudget(t *testing.T) {
 			}
 
 			summary := store.Snapshot().Summary
-			if len(summary.Frames) != 1 || summary.Frames[0].Family != "1234" || summary.Frames[0].Count != 2 {
-				t.Errorf("frames = %+v, want only family 1234 counted twice", summary.Frames)
+			if len(summary.Frames) != 2 ||
+				summary.Frames[0].Family != "1234" || summary.Frames[0].Count != 2 ||
+				summary.Frames[1].Family != "1235" || summary.Frames[1].Count != 1 {
+				t.Errorf("frames = %+v, want family 1234 counted twice and family 1235 counted once", summary.Frames)
 			}
-			if len(summary.Errors) != 1 || summary.Errors[0].Class != "timeout" || summary.Errors[0].Count != 2 {
-				t.Errorf("errors = %+v, want only timeout counted twice", summary.Errors)
+			wantErrors := []BusErrorAggregate{
+				{Scope: "active", Class: "echo_mismatch", Phase: "request", Count: 1},
+				{Scope: "active", Class: "timeout", Phase: "terminal", Count: 2},
+			}
+			if !slices.Equal(summary.Errors, wantErrors) {
+				t.Errorf("errors = %+v, want %+v", summary.Errors, wantErrors)
 			}
 			scope, frameType := path, "initiator_target"
 			if path == "abandoned" {
@@ -67,18 +73,20 @@ func TestBusObservabilityStoreEnforcesSeriesBudget(t *testing.T) {
 			wantBytes := map[frameBytesSeriesKey]uint64{
 				{Scope: scope, Family: "1234", FrameType: frameType, Part: "request"}:  14,
 				{Scope: scope, Family: "1234", FrameType: frameType, Part: "response"}: 6,
+				{Scope: scope, Family: "1235", FrameType: frameType, Part: "request"}:  7,
+				{Scope: scope, Family: "1235", FrameType: frameType, Part: "response"}: 3,
 			}
 			if !reflect.DeepEqual(store.frameBytes, wantBytes) {
 				t.Errorf("frame bytes = %v, want %v", store.frameBytes, wantBytes)
 			}
-			if got := summary.Counters.SeriesBudgetOverflowTotal; got != 4 {
-				t.Errorf("series overflow = %d, want 4", got)
+			if got := summary.Counters.SeriesBudgetOverflowTotal; got != 2 {
+				t.Errorf("series overflow = %d, want 2 for the new frame and error series", got)
 			}
 		})
 	}
 }
 
-func TestBusObservabilityStoreEnforcesSeriesHardCaps(t *testing.T) {
+func TestBusObservabilityStoreRetainsSeriesOverHardCaps(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.ObserveFirstSeriesBudget = observeFirstFramesHardCap + observeFirstErrorsHardCap + 10
 	store := NewBusObservabilityStore(cfg)
@@ -91,11 +99,11 @@ func TestBusObservabilityStoreEnforcesSeriesHardCaps(t *testing.T) {
 	frameKey, errorKey := frameSeriesKey{Family: "0000"}, errorSeriesKey{Class: "0000"}
 	store.incrementFrameLocked(frameKey)
 	store.incrementErrorLocked(errorKey)
-	if got := len(store.frames); got != observeFirstFramesHardCap {
-		t.Errorf("frame series = %d, want %d", got, observeFirstFramesHardCap)
+	if got, want := len(store.frames), observeFirstFramesHardCap+1; got != want {
+		t.Errorf("frame series = %d, want %d", got, want)
 	}
-	if got := len(store.errors); got != observeFirstErrorsHardCap {
-		t.Errorf("error series = %d, want %d", got, observeFirstErrorsHardCap)
+	if got, want := len(store.errors), observeFirstErrorsHardCap+1; got != want {
+		t.Errorf("error series = %d, want %d", got, want)
 	}
 	if store.frames[frameKey] != 2 || store.errors[errorKey] != 2 || store.seriesBudgetOverflowTotal != 2 {
 		t.Errorf("frame count = %d, error count = %d, series overflow = %d, want 2 each",
@@ -103,7 +111,7 @@ func TestBusObservabilityStoreEnforcesSeriesHardCaps(t *testing.T) {
 	}
 }
 
-func TestBusObservabilityStoreCountsTransmissionsSeparatelyFromErrors(t *testing.T) {
+func TestBusObservabilityStoreCountsActiveErrorFrames(t *testing.T) {
 	request := protocol.Frame{Source: 0x10, Target: 0x26, Primary: 0x12, Secondary: 0x34}
 	response := protocol.Frame{Source: 0x26, Target: 0x10, Primary: 0x12, Secondary: 0x34, Data: []byte{1}}
 	commandNACK := protocol.BusEvent{
@@ -130,9 +138,9 @@ func TestBusObservabilityStoreCountsTransmissionsSeparatelyFromErrors(t *testing
 		nackCount     uint64
 		crcCount      uint64
 	}{
-		{"response retransmission succeeds", []protocol.BusEvent{responseNACK, responseCRC, success}, []string{"success"}, 6, 1, 1},
-		{"response retransmission fails", []protocol.BusEvent{responseNACK, responseCRC, responseNACK, terminalCRC}, []string{"crc_mismatch"}, 6, 2, 2},
-		{"command retransmission fails", []protocol.BusEvent{commandNACK, commandNACK, commandOutcome}, []string{"nack", "nack"}, 0, 3, 0},
+		{"response retransmission succeeds", []protocol.BusEvent{responseNACK, responseCRC, success}, []string{"nack", "crc_mismatch", "success"}, 9, 1, 1},
+		{"response retransmission fails", []protocol.BusEvent{responseNACK, responseCRC, responseNACK, terminalCRC}, []string{"nack", "crc_mismatch", "nack", "crc_mismatch"}, 9, 2, 2},
+		{"command retransmission fails", []protocol.BusEvent{commandNACK, commandNACK, commandOutcome}, []string{"nack", "nack", "nack"}, 0, 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := NewBusObservabilityStore(DefaultConfig())
@@ -143,7 +151,7 @@ func TestBusObservabilityStoreCountsTransmissionsSeparatelyFromErrors(t *testing
 			}
 			snapshot := store.Snapshot()
 			if frames := snapshot.Summary.Frames; len(frames) != 1 || frames[0].Count != uint64(len(tc.outcomes)) {
-				t.Errorf("frames = %+v, want %d transmissions", frames, len(tc.outcomes))
+				t.Errorf("frames = %+v, want %d observed frames", frames, len(tc.outcomes))
 			}
 			var outcomes []string
 			for _, message := range snapshot.Messages {
@@ -168,7 +176,7 @@ func TestBusObservabilityStoreCountsTransmissionsSeparatelyFromErrors(t *testing
 	}
 }
 
-func TestBusObservabilityStoreResetsStalePeriodicityOnTraffic(t *testing.T) {
+func TestBusObservabilityStoreContinuesPeriodicityUntilEviction(t *testing.T) {
 	store := specimenPassiveStore()
 	store.cfg.ObserveFirstPeriodicityStaleTTL = time.Second
 	base := store.passive.processStartedAt
@@ -183,8 +191,43 @@ func TestBusObservabilityStoreResetsStalePeriodicityOnTraffic(t *testing.T) {
 		t.Fatalf("periodicity entries = %d, want 1", len(items))
 	}
 	item := items[0]
-	if want := 500 * time.Millisecond; item.SampleCount != 1 || item.LastInterval != want || item.MinInterval != want || item.MaxInterval != want || item.MeanInterval != want {
-		t.Errorf("periodicity = %+v, want only the post-gap sample of %v", item, want)
+	if item.SampleCount != 3 || item.LastInterval != 500*time.Millisecond || item.MinInterval != 500*time.Millisecond ||
+		item.MaxInterval != 2*time.Second || item.MeanInterval != 3500*time.Millisecond/3 {
+		t.Errorf("periodicity = %+v, want intervals of 1s, 2s and 500ms", item)
+	}
+	now = base.Add(5 * time.Second)
+	if entries := store.PeriodicitySnapshot(); len(entries) != 0 {
+		t.Errorf("periodicity after eviction = %+v, want no entries", entries)
+	}
+	store.OnPassiveClassifiedEvent(observabilityPassiveTransactionEvent(now, 0x10, 0x26, 0x12, 0x34))
+	if entries := store.PeriodicitySnapshot(); len(entries) != 1 || entries[0].SampleCount != 0 {
+		t.Errorf("periodicity after new traffic = %+v, want one entry with zero samples", entries)
+	}
+}
+
+func TestBusObservabilityStoreReportsEndpointReasonWithPreconfiguredPassiveTransport(t *testing.T) {
+	cfg := Config{
+		BroadcastListen:  true,
+		PassiveTransport: &transport.ENHTransport{},
+		TransportConfig:  TransportConfig{Protocol: TransportENH, Network: "tcp", Address: "192.0.2.1:9999"},
+	}
+	store := NewBusObservabilityStore(cfg)
+	const wantReason = "unsupported_or_misconfigured"
+	if got := store.passive.unavailableReason; got != wantReason {
+		t.Errorf("initial passive unavailable reason = %q, want %q", got, wantReason)
+	}
+	now := store.now()
+	store.now = func() time.Time { return now }
+	store.reconstructor = newPassiveTransactionReconstructorCore(cfg)
+	store.reconstructor.tap = &PassiveBusTap{status: PassiveTapStatus{
+		Connected: true, EndpointState: PassiveEndpointStateConnected, ConnectCount: 1, LastConnectAt: now,
+	}}
+	store.OnPassiveClassifiedEvent(PassiveClassifiedEvent{
+		Kind: PassiveClassifiedEventDiscontinuity, DiscontinuityReason: PassiveDiscontinuityConnected, ObservedAt: now,
+	})
+	capability := store.Snapshot().Summary.Status.Capability
+	if !capability.PassiveSupported || !capability.TapConnected || capability.PassiveAvailable || capability.PassiveReason != wantReason {
+		t.Errorf("passive capability = %+v, want supported, connected and unavailable with reason %q", capability, wantReason)
 	}
 }
 
@@ -192,7 +235,7 @@ func TestBusObservabilityStoreHonorsPreconfiguredPassiveTransport(t *testing.T) 
 	cfg := Config{
 		BroadcastListen:  true,
 		PassiveTransport: &transport.ENHTransport{},
-		TransportConfig:  TransportConfig{Protocol: TransportENH, Network: "tcp", Address: "192.0.2.1:9999"},
+		TransportConfig:  TransportConfig{Protocol: TransportENH, Network: "tcp", Address: "127.0.0.1:9999"},
 	}
 	store := NewBusObservabilityStore(cfg)
 	if got := store.passive.unavailableReason; got != "" {
