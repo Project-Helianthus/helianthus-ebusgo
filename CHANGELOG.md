@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Serialize passive event delivery with subscription shutdown, including critical
+  overflow teardown. Event delivery remains nonblocking.
+
 - Let hosts feed decoded passive bytes and reset events to a standalone
   read-only stream with `adaptermux.NewPassiveStream`.
 

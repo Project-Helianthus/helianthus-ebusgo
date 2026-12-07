@@ -192,7 +192,6 @@ type PassiveClassifiedSubscription struct {
 	priority      PassiveSubscriberPriority
 	ch            chan PassiveClassifiedEvent
 	reconstructor *PassiveTransactionReconstructor
-	closeOnce     sync.Once
 }
 
 func (subscription *PassiveClassifiedSubscription) Events() <-chan PassiveClassifiedEvent {
@@ -206,7 +205,7 @@ func (subscription *PassiveClassifiedSubscription) Close() {
 	if subscription == nil || subscription.reconstructor == nil {
 		return
 	}
-	subscription.reconstructor.unsubscribe(subscription, nil)
+	subscription.reconstructor.unsubscribe(subscription)
 }
 
 type passiveTransactionPhase uint8
@@ -270,6 +269,7 @@ type PassiveTransactionReconstructor struct {
 	pendingRecoveryReason string
 	localAddrSnapshotter  LocalBusAddressSnapshotter
 
+	// subscribersMu protects the map and serializes event sends with channel closure.
 	subscribersMu sync.Mutex
 	subscribers   map[uint64]*PassiveClassifiedSubscription
 	nextSubID     atomic.Uint64
@@ -1644,13 +1644,9 @@ func (reconstructor *PassiveTransactionReconstructor) publishAll(events []Passiv
 
 func (reconstructor *PassiveTransactionReconstructor) publish(event PassiveClassifiedEvent) {
 	reconstructor.subscribersMu.Lock()
-	subscribers := make([]*PassiveClassifiedSubscription, 0, len(reconstructor.subscribers))
-	for _, subscription := range reconstructor.subscribers {
-		subscribers = append(subscribers, subscription)
-	}
-	reconstructor.subscribersMu.Unlock()
+	defer reconstructor.subscribersMu.Unlock()
 
-	for _, subscription := range subscribers {
+	for _, subscription := range reconstructor.subscribers {
 		if trySendPassiveEvent(subscription.ch, event) {
 			continue
 		}
@@ -1658,7 +1654,7 @@ func (reconstructor *PassiveTransactionReconstructor) publish(event PassiveClass
 			continue
 		}
 		reconstructor.recordFanoutOverflow(subscription.name)
-		reconstructor.unsubscribe(subscription, &PassiveClassifiedEvent{
+		reconstructor.unsubscribeLocked(subscription, &PassiveClassifiedEvent{
 			Kind:                PassiveClassifiedEventDiscontinuity,
 			ObservedAt:          event.ObservedAt,
 			DiscontinuityReason: PassiveDiscontinuityCriticalSubscriberFault,
@@ -1667,13 +1663,7 @@ func (reconstructor *PassiveTransactionReconstructor) publish(event PassiveClass
 	}
 }
 
-func trySendPassiveEvent(ch chan PassiveClassifiedEvent, event PassiveClassifiedEvent) (sent bool) {
-	defer func() {
-		if recover() != nil {
-			sent = false
-		}
-	}()
-
+func trySendPassiveEvent(ch chan PassiveClassifiedEvent, event PassiveClassifiedEvent) bool {
 	select {
 	case ch <- event:
 		return true
@@ -1682,24 +1672,21 @@ func trySendPassiveEvent(ch chan PassiveClassifiedEvent, event PassiveClassified
 	}
 }
 
-func (reconstructor *PassiveTransactionReconstructor) unsubscribe(subscription *PassiveClassifiedSubscription, fault *PassiveClassifiedEvent) {
-	if reconstructor == nil || subscription == nil {
-		return
+func (reconstructor *PassiveTransactionReconstructor) unsubscribe(subscription *PassiveClassifiedSubscription) {
+	reconstructor.subscribersMu.Lock()
+	defer reconstructor.subscribersMu.Unlock()
+	if registered := reconstructor.subscribers[subscription.id]; registered != nil {
+		reconstructor.unsubscribeLocked(registered, nil)
 	}
+}
 
-	subscription.closeOnce.Do(func() {
-		reconstructor.subscribersMu.Lock()
-		if reconstructor.subscribers != nil {
-			delete(reconstructor.subscribers, subscription.id)
-		}
-		reconstructor.subscribersMu.Unlock()
-
-		if fault != nil {
-			drainPassiveSubscription(subscription.ch)
-			_ = trySendPassiveEvent(subscription.ch, *fault)
-		}
-		close(subscription.ch)
-	})
+func (reconstructor *PassiveTransactionReconstructor) unsubscribeLocked(subscription *PassiveClassifiedSubscription, fault *PassiveClassifiedEvent) {
+	delete(reconstructor.subscribers, subscription.id)
+	if fault != nil {
+		drainPassiveSubscription(subscription.ch)
+		_ = trySendPassiveEvent(subscription.ch, *fault)
+	}
+	close(subscription.ch)
 }
 
 func drainPassiveSubscription(ch chan PassiveClassifiedEvent) {
@@ -1736,16 +1723,11 @@ func (reconstructor *PassiveTransactionReconstructor) shutdownEvents() []Passive
 
 func (reconstructor *PassiveTransactionReconstructor) closeAllSubscribers() {
 	reconstructor.subscribersMu.Lock()
-	subscribers := make([]*PassiveClassifiedSubscription, 0, len(reconstructor.subscribers))
+	defer reconstructor.subscribersMu.Unlock()
 	for _, subscription := range reconstructor.subscribers {
-		subscribers = append(subscribers, subscription)
+		reconstructor.unsubscribeLocked(subscription, nil)
 	}
 	reconstructor.subscribers = nil
-	reconstructor.subscribersMu.Unlock()
-
-	for _, subscription := range subscribers {
-		reconstructor.unsubscribe(subscription, nil)
-	}
 }
 
 func (reconstructor *PassiveTransactionReconstructor) recordFanoutOverflow(name string) {
