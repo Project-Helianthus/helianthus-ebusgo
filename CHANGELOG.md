@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let hosts feed decoded passive bytes and reset events to a standalone
+  read-only stream with `adaptermux.NewPassiveStream`.
+
 - Let hosts canonicalize transport protocol names with
   `engine.CanonicalTransportProtocol` and check responder emission from
   transport settings with `engine.ResponderEmission`.

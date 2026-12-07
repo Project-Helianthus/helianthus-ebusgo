@@ -11,8 +11,8 @@ import (
 
 // passiveTransport implements transport.RawTransport and
 // transport.StreamEventReader for the passive observation path.
-// It reads third-party bus symbols from the multiplexer's passive
-// callback via a buffered channel.
+// It receives decoded bus symbols and reset boundaries via a buffered
+// channel.
 //
 // The passive tap can use this as a drop-in replacement for the
 // TCP-dialed observer transport — no escape decoding needed since
@@ -32,7 +32,15 @@ var (
 
 const passiveTransportBuffer = 512 // capacity: bus symbols for passive path
 
-// newPassiveTransport creates a passive transport backed by the mux.
+// NewPassiveStream creates a read-only transport that a caller can feed
+// with decoded StreamEventByte and StreamEventReset events. The stream
+// also implements transport.StreamEventReader. Calls to deliver after
+// stream.Close have no effect.
+func NewPassiveStream() (stream transport.RawTransport, deliver func(transport.StreamEvent)) {
+	pt := newPassiveTransport()
+	return pt, pt.enqueue
+}
+
 func newPassiveTransport() *passiveTransport {
 	return &passiveTransport{
 		events: make(chan transport.StreamEvent, passiveTransportBuffer),
@@ -42,13 +50,6 @@ func newPassiveTransport() *passiveTransport {
 
 // deliver is called by the mux's passive callback to feed events.
 func (t *passiveTransport) deliver(event PassiveEvent) {
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return
-	}
-	t.mu.Unlock()
-
 	var se transport.StreamEvent
 	switch event.Kind {
 	case PassiveEventSymbol:
@@ -81,6 +82,16 @@ func (t *passiveTransport) deliver(event PassiveEvent) {
 	default:
 		return
 	}
+	t.enqueue(se)
+}
+
+func (t *passiveTransport) enqueue(se transport.StreamEvent) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
+	t.mu.Unlock()
 
 	// AM52/AM-fix5/Codex-R6/XR_PASSIVE_RESET_BACKPRESSURE:
 	//
