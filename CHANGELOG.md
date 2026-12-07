@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Let drivers reuse the startup source-address policy with
+  `engine.ResolveSourceSelectionPath`, `engine.StartupSourceSelectionConfigWithHint`
+  and `engine.NewSourceSelectionBusAdapter`.
+
 - Let hosts read the current passive observation state and subscribe to ordered
   state changes from the eBUS engine's bus observability store.
 
