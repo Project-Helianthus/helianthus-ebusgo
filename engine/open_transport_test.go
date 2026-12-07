@@ -227,7 +227,7 @@ func TestOpenTransportConnectionFailures(t *testing.T) {
 					return conn, nil
 				},
 			}}
-			tr, closeFn, err := OpenTransport(nil, cfg)
+			tr, closeFn, err := OpenTransport(nil, cfg) //nolint:staticcheck // Exercise the nil-context fallback.
 			checkOpenTransportError(t, tr, closeFn, err, tc.wantErr, tc.cause)
 			if conn.closes != tc.closes {
 				t.Fatalf("connection closed %d times, want %d", conn.closes, tc.closes)
@@ -248,7 +248,7 @@ func TestOpenTransportPreset(t *testing.T) {
 				return nil, nil
 			},
 		}}
-		got, closeFn, err := OpenTransport(nil, cfg)
+		got, closeFn, err := OpenTransport(context.Background(), cfg)
 		if !bytes.Equal(tr.features, []byte{1}) || tr.closes != 0 {
 			t.Fatalf("preset initialized with %x and closed %d times, want [01] and 0", tr.features, tr.closes)
 		}
@@ -264,7 +264,7 @@ func TestOpenTransportPreset(t *testing.T) {
 		}
 	}
 	plain := transport.NewLoopback()
-	got, closeFn, err := OpenTransport(nil, Config{Transport: plain})
+	got, closeFn, err := OpenTransport(context.Background(), Config{Transport: plain})
 	if got != plain || closeFn == nil || err != nil {
 		t.Fatalf("OpenTransport = (%v, %v, %v), want original loopback, closer, nil", got, closeFn != nil, err)
 	}
@@ -279,7 +279,7 @@ func TestOpenTransportEbusdCloseUsesTransport(t *testing.T) {
 		Address: "ebusd-tcp://127.0.0.1:8888",
 		Dial:    func(context.Context, string, string, time.Duration) (net.Conn, error) { return conn, nil },
 	}}
-	tr, closeFn, err := OpenTransport(nil, cfg)
+	tr, closeFn, err := OpenTransport(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestOpenTransportAppliesScanTimeoutAfterNormalization(t *testing.T) {
 	const scanTimeout = 2 * time.Second
 	conn := &openTransportConn{}
 	conn.read.WriteByte(0x42)
-	tr, closeFn, err := OpenTransport(nil, Config{
+	tr, closeFn, err := OpenTransport(context.Background(), Config{
 		ScanRequestTimeout: scanTimeout,
 		TransportConfig: TransportConfig{
 			Address:      "tcp-plain://127.0.0.1:19001",
