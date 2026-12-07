@@ -57,7 +57,7 @@ type AdapterDirectSettings struct {
 
 	// OnConnectionLost receives the first terminal loss ("adapter_connection_lost"
 	// or "proxy_listener_failed"). It must not block or call back into the mux
-	// or listener. With no callback the mux reconnects in place.
+	// or listener. The returned mux also exposes the loss through Lost.
 	OnConnectionLost func(reason string)
 }
 
@@ -68,9 +68,10 @@ func (e *AdapterDirectConfigError) Error() string { return e.err.Error() }
 
 func (e *AdapterDirectConfigError) Unwrap() error { return e.err }
 
-// OpenAdapterDirect opens an adapter-direct transport and returns its
-// per-generation transaction classifier and a close function. The close
-// function also shuts down the optional proxy listener and passive transport.
+// OpenAdapterDirect opens an adapter-direct transport and returns its mux and
+// a close function. The mux provides the transaction classifier and generation
+// health. The close function also shuts down the optional proxy listener and
+// passive transport.
 // Adapter-direct endpoints are written back as a canonical protocol, network
 // and address. Other transport protocols return nil results and no error.
 func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ transport.RawTransport, _ *Mux, _ func() error, openErr error) {
@@ -151,29 +152,32 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 	trace := &handshakeTrace{}
 	muxCfg.Logger = trace.logger(settings.Logger)
 	defer func() { openErr = trace.finish(openErr) }()
-	mux := New(muxCfg)
-	var proxyListenerLost func()
-	if owner := settings.OnConnectionLost; owner != nil {
-		var connectionLostOnce sync.Once
-		report := func(reason string) {
-			connectionLostOnce.Do(func() { owner(reason) })
-		}
-		mux.SetConnectionLostCallback(func() { report("adapter_connection_lost") })
-		proxyListenerLost = func() { report("proxy_listener_failed") }
+	ctx, cancel := context.WithCancel(ctx)
+	health := &generationHealth{
+		cancel:           cancel,
+		lost:             make(chan transport.LossTrigger, 1),
+		onConnectionLost: settings.OnConnectionLost,
 	}
+	ctx = context.WithValue(ctx, generationHealthKey{}, health)
+	mux := New(muxCfg)
+	mux.SetConnectionLostCallback(func() {
+		if health.lossClaimed.CompareAndSwap(false, true) {
+			health.publishLoss(transport.LossTriggerAdapterConnectionLost)
+		}
+	})
 
 	var passive transport.RawTransport
 	if settings.BroadcastListen {
 		passive = mux.PassiveTransport()
 	}
 
-	var proxyListener *ProxyListener
 	var closeOnce sync.Once
 	var closeErr error
 	closer := func() error {
 		closeOnce.Do(func() {
-			if proxyListener != nil {
-				if err := proxyListener.Close(); err != nil {
+			defer cancel()
+			if health.proxy != nil {
+				if err := health.proxy.Close(); err != nil {
 					log.Printf("adapter-direct: proxyListener.Close: %v", err)
 				}
 			}
@@ -192,12 +196,14 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 	log.Printf("adapter-direct: connected to %s/%s", network, address)
 
 	if settings.ProxyListenAddr != "" {
-		var onProxyFatal func(error)
-		if proxyListenerLost != nil {
-			onProxyFatal = func(err error) {
-				mux.RetireManagedProxySessions()
-				log.Printf("adapter-direct: proxy listener failed: %v", err)
-				proxyListenerLost()
+		onProxyFatal := func(err error) {
+			// Claim first, but publish only after retiring existing sessions.
+			// An upstream callback can lose the claim without waiting for them.
+			first := health.lossClaimed.CompareAndSwap(false, true)
+			mux.RetireManagedProxySessions()
+			log.Printf("adapter-direct: proxy listener failed: %v", err)
+			if first {
+				health.publishLoss(transport.LossTriggerProxyListenerFailed)
 			}
 		}
 		pl, err := NewProxyListenerWithFatalCallback(ctx, mux, settings.ProxyListenAddr, log.Default(), onProxyFatal)
@@ -207,7 +213,7 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 			}
 			return nil, nil, nil, fmt.Errorf("proxy listener: %w", err)
 		}
-		proxyListener = pl
+		health.proxy = pl
 		log.Printf("adapter-direct: proxy listener on %s", pl.Addr())
 	}
 
