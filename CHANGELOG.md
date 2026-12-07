@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `engine.PassiveTransportSupported` and
+  `engine.PassiveTransportUnavailableReason` so hosts and drivers can check
+  whether a transport configuration supports passive observation.
+
 - Add `protocol.Bus.SendOnce` for a single command attempt with per-request
   evidence of no transmission, full transmission, or uncertain delivery.
 
