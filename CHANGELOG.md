@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `adaptermux.OpenAdapterDirect` so drivers can open an adapter-direct
+  transport with its multiplexer, optional ENH proxy listener and classifier
+  from an instance's settings.
+
 - Add `engine.OpenTransport` so drivers can open and initialize an active
   eBUS transport from an instance's transport settings.
 
