@@ -64,6 +64,7 @@ func (store *BusObservabilityStore) RenderPrometheus() string {
 	passiveTiming := store.passiveTimingQuality
 	transportClass := store.transportClass
 	featureFlags := store.cfg.ObserveFirstFlags
+	watchEfficiency := store.watchEfficiencySnapshotLocked(now)
 	store.mu.Unlock()
 
 	var buffer bytes.Buffer
@@ -338,6 +339,8 @@ func (store *BusObservabilityStore) RenderPrometheus() string {
 	writer.writeHelp("ebus_passive_reconstructor_invalid_src_class_skipped_total", "Passive reconstructor bytes rejected as non-initiator-class in source position (P6 SRC AddressClass validation; direct measure of upstream byte loss).")
 	writer.writeType("ebus_passive_reconstructor_invalid_src_class_skipped_total", "counter")
 	writer.writeCounterSample("ebus_passive_reconstructor_invalid_src_class_skipped_total", float64(snapshot.InvalidSrcClassSkippedTotal), nil)
+
+	watchEfficiency.writePrometheus(writer, now)
 
 	return buffer.String()
 }

@@ -83,7 +83,8 @@ type BusObservabilityStore struct {
 	periodicityOverflowTotal  uint64
 	seriesBudgetOverflowTotal uint64
 
-	passive passiveWarmupRuntime
+	passive         passiveWarmupRuntime
+	watchEfficiency watchEfficiencyRuntime
 
 	specimens specimens.Store
 
@@ -215,6 +216,11 @@ func NewBusObservabilityStore(cfg Config) *BusObservabilityStore {
 		recent:                 make([]BusMessageRecord, cfg.ObserveFirstRecentMessageCapacity),
 		addressBuckets:         make(map[byte]string),
 		periodicity:            make(map[periodicityKey]*BusPeriodicityEntry),
+		watchEfficiency: watchEfficiencyRuntime{
+			buckets:   make(map[watchEfficiencyBucketKey]*watchEfficiencyBucketRuntime),
+			ambiguous: make(map[watchEfficiencyAmbiguousKey]uint64),
+			missed:    make(map[watchEfficiencyMissedKey]uint64),
+		},
 		passive: passiveWarmupRuntime{
 			processStartedAt: now,
 			state:            "unavailable",

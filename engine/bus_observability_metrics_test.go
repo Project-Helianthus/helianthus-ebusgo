@@ -726,4 +726,19 @@ ebus_passive_reconstructor_prefix_resync_skipped_total 10
 # HELP ebus_passive_reconstructor_invalid_src_class_skipped_total Passive reconstructor bytes rejected as non-initiator-class in source position (P6 SRC AddressClass validation; direct measure of upstream byte loss).
 # TYPE ebus_passive_reconstructor_invalid_src_class_skipped_total counter
 ebus_passive_reconstructor_invalid_src_class_skipped_total 11
+# HELP passive_hits_total Observe-first scheduler reads served from passive shadow.
+# TYPE passive_hits_total counter
+# HELP direct_apply_total Observe-first passive direct-apply writes accepted by shadow runtime descriptor bucket.
+# TYPE direct_apply_total counter
+# HELP ebus_passive_direct_apply_candidates_evaluated_total Observe-first passive direct-apply candidates evaluated, including rejected shadow writes.
+# TYPE ebus_passive_direct_apply_candidates_evaluated_total counter
+ebus_passive_direct_apply_candidates_evaluated_total 0
+# HELP active_reads_avoided_total Observe-first active reads avoided by passive shadow hits or direct-apply.
+# TYPE active_reads_avoided_total counter
+# HELP active_read_saved_seconds Bucket-level estimate from recent active logical request-complete durations; not a per-key guarantee.
+# TYPE active_read_saved_seconds gauge
+# HELP ambiguous_total Observe-first watch-efficiency events that could not be bucketed.
+# TYPE ambiguous_total counter
+# HELP missed_due_to_transport_limitations_total Observe-first-eligible reads that fell back to active due to passive capability limitations.
+# TYPE missed_due_to_transport_limitations_total counter
 `

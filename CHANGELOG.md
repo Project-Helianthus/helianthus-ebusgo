@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add eBUS engine Prometheus metrics for passive shadow hits, direct applies,
+  avoided active reads, saved-time estimates, ambiguous events and reads that
+  fell back to active because of transport limits.
+
 - Add Prometheus text rendering and an HTTP handler for eBUS engine metrics.
 
 - Add an eBUS engine store for active and passive bus observations. Hosts can
