@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Validate eBUS transport settings before dialing and preserve the INIT attempt
+  details on handshake failures. The engine and adapter-direct openers use the
+  same endpoint normalization.
+
 - Let hosts classify eBUS open and connection failures and report bounded,
   redacted cause text with `engine.OpenFailureClass` and `engine.OpenFailureCause`.
   `engine.RejectConfig` marks configuration errors rejected before dialing.

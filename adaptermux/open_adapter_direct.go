@@ -2,19 +2,16 @@ package adaptermux
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
-	"net"
-	"net/url"
 	"os"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-ebusgo/adaptermux/v8classifier"
+	"github.com/Project-Helianthus/helianthus-ebusgo/engine"
 	ebuserrors "github.com/Project-Helianthus/helianthus-ebusgo/errors"
 	"github.com/Project-Helianthus/helianthus-ebusgo/transport"
 )
@@ -76,21 +73,21 @@ func (e *AdapterDirectConfigError) Unwrap() error { return e.err }
 // function also shuts down the optional proxy listener and passive transport.
 // Adapter-direct endpoints are written back as a canonical protocol, network
 // and address. Other transport protocols return nil results and no error.
-func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (transport.RawTransport, *Mux, func() error, error) {
-	normalized, err := normalizeAdapterDirectEndpoint(adapterDirectEndpoint{
-		Protocol: settings.Protocol, Network: settings.Network, Address: settings.Address,
+func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ transport.RawTransport, _ *Mux, _ func() error, openErr error) {
+	normalized, err := engine.NormalizeTransportConfig(engine.TransportConfig{
+		Protocol: engine.TransportProtocol(settings.Protocol), Network: settings.Network, Address: settings.Address,
 	})
 	if err != nil {
-		return nil, nil, nil, &AdapterDirectConfigError{err}
+		return nil, nil, nil, rejectAdapterDirectConfig(err)
 	}
 	if normalized.Protocol != adapterDirectProtocol && normalized.Protocol != adapterDirectENSProtocol {
 		return nil, nil, nil, nil
 	}
-	settings.Protocol, settings.Network, settings.Address = normalized.Protocol, normalized.Network, normalized.Address
+	settings.Protocol, settings.Network, settings.Address = string(normalized.Protocol), normalized.Network, normalized.Address
 	network, address := normalized.Network, normalized.Address
 	if address == "" {
 		err := fmt.Errorf("adapter-direct requires an address (e.g. adapter-direct://boiler.local:9999): %w", ebuserrors.ErrInvalidPayload)
-		return nil, nil, nil, &AdapterDirectConfigError{err}
+		return nil, nil, nil, rejectAdapterDirectConfig(err)
 	}
 
 	adapterProtocol := "enh"
@@ -105,7 +102,6 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (tr
 		WriteTimeout:       settings.WriteTimeout,
 		AdapterStepMemory:  settings.AdapterStepMemory,
 		BlackholeThreshold: settings.BlackholeThreshold,
-		Logger:             settings.Logger,
 	}
 	phantomRejectBytes := "0x71"
 	if settings.PhantomInitiatorRejectBytes != nil {
@@ -114,7 +110,7 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (tr
 	phantomBytes, err := parseHexByteList(phantomRejectBytes)
 	if err != nil {
 		err := fmt.Errorf("invalid -phantom-initiator-reject-bytes %q: %w", phantomRejectBytes, err)
-		return nil, nil, nil, &AdapterDirectConfigError{err}
+		return nil, nil, nil, rejectAdapterDirectConfig(err)
 	}
 	if len(phantomBytes) != 0 {
 		muxCfg.IsKnownInitiatorByte = func(b byte) bool {
@@ -134,7 +130,7 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (tr
 		timing = *settings.Timing
 	}
 	if err := timing.apply(&muxCfg); err != nil {
-		return nil, nil, nil, &AdapterDirectConfigError{err}
+		return nil, nil, nil, rejectAdapterDirectConfig(err)
 	}
 	if muxCfg.WriteTimeout == 0 {
 		muxCfg.WriteTimeout = 5 * time.Second
@@ -144,7 +140,7 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (tr
 		parsedMode, err := v8classifier.ParseMode(envMode)
 		if err != nil {
 			err := fmt.Errorf("invalid %s=%q (expected off|shadow|enforce): %w", v8classifier.EnvVarName, envMode, err)
-			return nil, nil, nil, &AdapterDirectConfigError{err}
+			return nil, nil, nil, rejectAdapterDirectConfig(err)
 		}
 		muxCfg.V8ClassifierMode = parsedMode
 		if parsedMode != v8classifier.ModeOff {
@@ -152,6 +148,9 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (tr
 		}
 	}
 
+	trace := &handshakeTrace{}
+	muxCfg.Logger = trace.logger(settings.Logger)
+	defer func() { openErr = trace.finish(openErr) }()
 	mux := New(muxCfg)
 	var proxyListenerLost func()
 	if owner := settings.OnConnectionLost; owner != nil {
@@ -251,225 +250,4 @@ func parseHexByteList(value string) ([]byte, error) {
 		out = append(out, byte(parsed))
 	}
 	return out, nil
-}
-
-type adapterDirectEndpoint struct {
-	Protocol string
-	Network  string
-	Address  string
-}
-
-func normalizeAdapterDirectEndpoint(config adapterDirectEndpoint) (adapterDirectEndpoint, error) {
-	config.Protocol = canonicalTransportProtocol(config.Protocol)
-	config.Network = strings.ToLower(strings.TrimSpace(config.Network))
-	config.Address = strings.TrimSpace(config.Address)
-
-	if !strings.Contains(config.Address, "://") && !isSerialEndpointForm(config.Address) {
-		if config.Protocol == "" {
-			config.Protocol = "enh"
-		}
-		serial, isSerial, err := normalizeSerialDeviceConfig(config)
-		if err != nil {
-			return adapterDirectEndpoint{}, fmt.Errorf("invalid gateway transport endpoint: %w: %w", ebuserrors.ErrInvalidPayload, err)
-		}
-		if isSerial {
-			return serial, nil
-		}
-		if isAdapterDirectTransportProtocol(config.Protocol) &&
-			(config.Network == "" || (config.Network == "unix" && strings.Contains(config.Address, ":"))) {
-			config.Network = "tcp"
-		}
-		return config, nil
-	}
-
-	protocol, network, address, err := parseTransportEndpoint(config.Address, config.Protocol)
-	if err != nil {
-		return adapterDirectEndpoint{}, fmt.Errorf("invalid gateway transport endpoint: %w: %w", ebuserrors.ErrInvalidPayload, err)
-	}
-	config.Protocol = protocol
-	config.Network = network
-	config.Address = address
-	return config, nil
-}
-
-// normalizeSerialDeviceConfig resolves a bare device path, or an explicit serial
-// network, to the adapter-direct path. Only the embedded adapter mux owns a
-// serial device, and only the enhanced protocols run over one.
-func normalizeSerialDeviceConfig(config adapterDirectEndpoint) (adapterDirectEndpoint, bool, error) {
-	explicit := config.Network == NetworkSerial
-	if !explicit && ((config.Network != "" && config.Network != "unix") || !isSerialDevicePath(config.Address)) {
-		return config, false, nil
-	}
-	protocol, ok := serialAdapterDirectProtocol(config.Protocol)
-	if !ok {
-		if explicit {
-			return config, false, fmt.Errorf("protocol %q cannot use a serial device", config.Protocol)
-		}
-		return config, false, nil
-	}
-	if !path.IsAbs(config.Address) {
-		return config, false, fmt.Errorf("serial device path %q is not absolute", config.Address)
-	}
-	config.Protocol = protocol
-	config.Network = NetworkSerial
-	return config, true, nil
-}
-
-func serialAdapterDirectProtocol(protocol string) (string, bool) {
-	switch protocol {
-	case "enh", adapterDirectProtocol:
-		return adapterDirectProtocol, true
-	case "ens", adapterDirectENSProtocol:
-		return adapterDirectENSProtocol, true
-	default:
-		return "", false
-	}
-}
-
-// isSerialEndpointForm recognizes the path-only URI form, such as
-// ens:/dev/ttyUSB0. A host:port address cannot match: it has no slash.
-func isSerialEndpointForm(address string) bool {
-	scheme, rest, ok := strings.Cut(address, ":")
-	return ok && isSerialCapableScheme(strings.ToLower(scheme)) && isSerialDevicePath(rest)
-}
-
-func isSerialCapableScheme(scheme string) bool {
-	switch scheme {
-	case "enh", "ens", "adapter-direct", "adapter-direct-ens":
-		return true
-	default:
-		return false
-	}
-}
-
-// isSerialDevicePath distinguishes a serial device from a Unix socket: any path
-// under /dev/ qualifies even while its device is unplugged, any other path only
-// while it resolves to a character device.
-func isSerialDevicePath(devicePath string) bool {
-	if !path.IsAbs(devicePath) {
-		return false
-	}
-	devicePath = path.Clean(devicePath)
-	if strings.HasPrefix(devicePath, "/dev/") {
-		return true
-	}
-	info, err := os.Stat(devicePath)
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
-}
-
-func isAdapterDirectTransportProtocol(protocol string) bool {
-	protocol = canonicalTransportProtocol(protocol)
-	return protocol == adapterDirectProtocol || protocol == adapterDirectENSProtocol
-}
-
-func canonicalTransportProtocol(protocol string) string {
-	switch normalized := strings.ToLower(strings.TrimSpace(protocol)); normalized {
-	case "ebusd":
-		return "ebusd-tcp"
-	default:
-		return normalized
-	}
-}
-
-func parseTransportEndpoint(endpoint string, fallbackProtocol string) (string, string, string, error) {
-	parsed, err := url.Parse(endpoint)
-	if err != nil {
-		return "", "", "", fmt.Errorf("gateway transport endpoint parse failed %q: %w", endpoint, err)
-	}
-
-	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
-	if scheme == "" {
-		return "", "", "", fmt.Errorf("gateway transport endpoint missing scheme %q", endpoint)
-	}
-
-	protocol := fallbackProtocol
-	switch scheme {
-	case "enh":
-		protocol = "enh"
-	case "ens":
-		// ENS and ENH differ by speed on serial devices. A network ENS
-		// endpoint uses ENH.
-		protocol = "enh"
-	case "udp-plain":
-		protocol = "udp-plain"
-	case "tcp-plain":
-		protocol = "tcp-plain"
-	case "ebusd", "ebusd-tcp":
-		protocol = "ebusd-tcp"
-	case "tcp":
-		if protocol == "" {
-			protocol = "tcp-plain"
-		}
-	case "unix":
-	case "adapter-direct":
-		protocol = adapterDirectProtocol
-	case "adapter-direct-ens":
-		protocol = adapterDirectENSProtocol
-	default:
-		return "", "", "", fmt.Errorf("gateway transport endpoint unsupported scheme %q", scheme)
-	}
-
-	network := ""
-	address := ""
-	switch {
-	case parsed.Host != "":
-		network = "tcp"
-		if scheme == "udp-plain" {
-			network = "udp"
-		}
-		address = strings.TrimSpace(parsed.Host)
-	case parsed.Path != "" && parsed.Path != "/":
-		network = "unix"
-		address = strings.TrimSpace(parsed.Path)
-		if isSerialCapableScheme(scheme) && isSerialDevicePath(address) {
-			if parsed.RawQuery != "" || parsed.Fragment != "" {
-				return "", "", "", fmt.Errorf("gateway transport endpoint %q has a query or fragment on a serial device path", endpoint)
-			}
-			network = NetworkSerial
-			protocol = adapterDirectProtocol
-			if scheme == "ens" || scheme == "adapter-direct-ens" {
-				protocol = adapterDirectENSProtocol
-			}
-		}
-	default:
-		return "", "", "", fmt.Errorf("gateway transport endpoint %q missing host or unix path", endpoint)
-	}
-
-	if scheme == "tcp" && network != "tcp" {
-		return "", "", "", fmt.Errorf("gateway transport endpoint %q missing tcp host", endpoint)
-	}
-	if scheme == "udp-plain" && network != "udp" {
-		return "", "", "", fmt.Errorf("gateway transport endpoint %q missing udp host", endpoint)
-	}
-	if scheme == "tcp-plain" && network != "tcp" {
-		return "", "", "", fmt.Errorf("gateway transport endpoint %q missing tcp host", endpoint)
-	}
-	if scheme == "unix" && network != "unix" {
-		return "", "", "", fmt.Errorf("gateway transport endpoint %q missing unix path", endpoint)
-	}
-	if network == "tcp" || network == "udp" {
-		if err := validateNetworkTransportHostPort(address); err != nil {
-			return "", "", "", fmt.Errorf("gateway transport endpoint %q invalid %s host:port: %w", endpoint, network, err)
-		}
-	}
-	if protocol == "" {
-		protocol = "enh"
-	}
-
-	return protocol, network, address, nil
-}
-
-func validateNetworkTransportHostPort(address string) error {
-	host, portText, err := net.SplitHostPort(strings.TrimSpace(address))
-	if err != nil {
-		return err
-	}
-	if strings.TrimSpace(host) == "" {
-		return errors.New("host is empty")
-	}
-	port, err := strconv.ParseUint(strings.TrimSpace(portText), 10, 16)
-	if err != nil || port == 0 {
-		return fmt.Errorf("port %q is not in numeric range 1..65535", portText)
-	}
-	return nil
 }
