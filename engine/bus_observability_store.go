@@ -86,6 +86,10 @@ type BusObservabilityStore struct {
 	passive         passiveWarmupRuntime
 	watchEfficiency watchEfficiencyRuntime
 
+	passiveStateCallback      func(time.Time, string)
+	passiveStateNotifications []passiveStateNotification
+	deliveringPassiveState    bool
+
 	specimens specimens.Store
 
 	// activeArbitrationHoldProvider returns the adapter multiplexer's
@@ -1167,6 +1171,7 @@ func (store *BusObservabilityStore) setPassiveStateLocked(at time.Time, next str
 	key := store.passive.state + "->" + next
 	store.passive.transitions[key]++
 	store.passive.state = next
+	store.queuePassiveStateNotificationLocked(at, next)
 	if next != "warming_up" {
 		store.passive.connectedWindow = 0
 		store.passive.requiredTransactions = 0

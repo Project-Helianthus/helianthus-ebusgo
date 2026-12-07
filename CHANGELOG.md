@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Let hosts read the current passive observation state and subscribe to ordered
+  state changes from the eBUS engine's bus observability store.
+
 - Add eBUS engine Prometheus metrics for passive shadow hits, direct applies,
   avoided active reads, saved-time estimates, ambiguous events and reads that
   fell back to active because of transport limits.
