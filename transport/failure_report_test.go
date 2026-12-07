@@ -260,7 +260,7 @@ func TestPassiveFailureReportContextlessRead(t *testing.T) {
 	}
 }
 
-func TestPassiveFailureReportRecoversENHReads(t *testing.T) {
+func TestPassiveFailureReportReportsFirstENHReadError(t *testing.T) {
 	desynced := newSSTConn(sstChunk{data: []byte{0x85}})
 	dial, reconnected := sstDialINIT()
 	reset := sstReset(0x00)
@@ -270,15 +270,16 @@ func TestPassiveFailureReportRecoversENHReads(t *testing.T) {
 		recovered *sstConn
 		read      func(RawTransport) error
 		wantErr   error
+		want      LossTrigger
 	}{
 		{"parser desync", NewENHTransport(desynced, 0, 0), desynced, func(raw RawTransport) error {
 			_, err := raw.(StreamEventReader).ReadEvent()
 			return err
-		}, ebuserrors.ErrInvalidPayload},
+		}, ebuserrors.ErrInvalidPayload, LossTriggerProviderFailed},
 		{"adapter reset", NewENHTransport(newSSTConn(sstChunk{data: reset[:]}), 0, 0, WithDialFunc(dial)), reconnected, func(raw RawTransport) error {
 			_, err := raw.ReadByte()
 			return err
-		}, ebuserrors.ErrAdapterReset},
+		}, ebuserrors.ErrAdapterReset, LossTriggerAdapterConnectionLost},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Cleanup(func() { _ = test.raw.Close() })
@@ -289,19 +290,20 @@ func TestPassiveFailureReportRecoversENHReads(t *testing.T) {
 				calls++
 				trigger, reported = got, err
 			})
-			if err := test.read(wrapped); !errors.Is(err, test.wantErr) {
-				t.Fatalf("read error = %v, want %v", err, test.wantErr)
+			firstErr := test.read(wrapped)
+			if !errors.Is(firstErr, test.wantErr) {
+				t.Fatalf("read error = %v, want %v", firstErr, test.wantErr)
 			}
-			if calls != 0 {
-				t.Errorf("recoverable read produced %d reports, want none", calls)
+			if calls != 1 || trigger != test.want || reported != firstErr {
+				t.Errorf("first read = %v, reports = %d, report = (%q, %v), want one %q report with the read error", firstErr, calls, trigger, reported, test.want)
 			}
 			test.recovered.push(sstChunk{data: []byte{0x42}})
 			if value, err := wrapped.ReadByte(); value != 0x42 || err != nil {
 				t.Fatalf("read after recovery = (%x, %v), want (42, nil)", value, err)
 			}
 			test.recovered.push(sstChunk{err: io.EOF})
-			if err := test.read(wrapped); !errors.Is(err, ebuserrors.ErrTransportClosed) || calls != 1 || trigger != LossTriggerTransportClosed || reported != err {
-				t.Errorf("terminal read = %v, reports = %d, last report = (%q, %v), want one transport_closed report with the read error", err, calls, trigger, reported)
+			if err := test.read(wrapped); !errors.Is(err, ebuserrors.ErrTransportClosed) || calls != 1 || trigger != test.want || reported != firstErr {
+				t.Errorf("terminal read = %v, reports = %d, last report = (%q, %v), want closed error and only the original %q report", err, calls, trigger, reported, test.want)
 			}
 			test.recovered.push(sstChunk{err: io.EOF})
 			if err := test.read(wrapped); !errors.Is(err, ebuserrors.ErrTransportClosed) || calls != 1 {
@@ -311,24 +313,26 @@ func TestPassiveFailureReportRecoversENHReads(t *testing.T) {
 	}
 }
 
-func TestPassiveFailureReportReportsJoinedClose(t *testing.T) {
+func TestPassiveFailureReportClassifiesReadErrors(t *testing.T) {
 	for _, test := range []struct {
 		cause error
 		want  LossTrigger
 	}{
-		{ebuserrors.ErrInvalidPayload, LossTriggerTransportClosed},
+		{ebuserrors.ErrInvalidPayload, LossTriggerProviderFailed},
 		{ebuserrors.ErrAdapterReset, LossTriggerAdapterConnectionLost},
+		{fmt.Errorf("read: %w", ebuserrors.ErrAdapterReset), LossTriggerAdapterConnectionLost},
+		{errors.Join(ebuserrors.ErrTransportClosed, ebuserrors.ErrInvalidPayload), LossTriggerTransportClosed},
+		{errors.Join(ebuserrors.ErrTransportClosed, ebuserrors.ErrAdapterReset), LossTriggerAdapterConnectionLost},
 	} {
-		cause := errors.Join(ebuserrors.ErrTransportClosed, test.cause)
-		raw := &failureReportRaw{cause}
+		raw := &failureReportRaw{test.cause}
 		var trigger LossTrigger
 		wrapped := WithPassiveFailureReport(raw, func(got LossTrigger, err error) {
 			trigger = got
-			if err != cause {
-				t.Errorf("reported %v, want the original error %v", err, cause)
+			if err != test.cause {
+				t.Errorf("reported %v, want the original error %v", err, test.cause)
 			}
 		})
-		if _, err := wrapped.ReadByte(); err != cause || trigger != test.want {
+		if _, err := wrapped.ReadByte(); err != test.cause || trigger != test.want {
 			t.Errorf("read error = %v, trigger = %q, want original error and %q", err, trigger, test.want)
 		}
 	}

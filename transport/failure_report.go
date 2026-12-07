@@ -46,11 +46,10 @@ func WithFailureReport(raw RawTransport, report func(LossTrigger, error)) RawTra
 	return wrapFailureReport(raw, report, false)
 }
 
-// WithPassiveFailureReport calls report synchronously on the first terminal
-// read error. It ignores cancellation, timeouts, driver unavailability and
-// stale generations. Invalid payloads and adapter resets are recoverable
-// unless the error also indicates a closed transport. Context-aware reads
-// are ignored if their context has ended when the error is observed.
+// WithPassiveFailureReport calls report synchronously on the first read error
+// other than cancellation, deadline expiry, timeout, driver unavailability or
+// a stale generation. It ignores errors from reads whose context has ended
+// when the error is observed.
 func WithPassiveFailureReport(raw RawTransport, report func(LossTrigger, error)) RawTransport {
 	return wrapFailureReport(raw, report, true)
 }
@@ -79,10 +78,6 @@ func (t *failureReportingTransport) readFailed(ctx context.Context, err error) {
 		errors.Is(err, ErrStaleDriverGeneration) {
 		return
 	}
-	if (errors.Is(err, ebuserrors.ErrInvalidPayload) || errors.Is(err, ebuserrors.ErrAdapterReset)) &&
-		!errors.Is(err, ebuserrors.ErrTransportClosed) {
-		return
-	}
 	t.reportFailure(err)
 }
 
@@ -94,7 +89,7 @@ func (t *failureReportingTransport) reportFailure(err error) {
 
 func (t *failureReportingTransport) ReadByte() (byte, error) {
 	value, err := t.RawTransport.ReadByte()
-	t.readFailed(nil, err)
+	t.readFailed(context.Background(), err)
 	return value, err
 }
 
@@ -117,7 +112,7 @@ type streamFailureReportingTransport struct {
 
 func (t *streamFailureReportingTransport) ReadEvent() (StreamEvent, error) {
 	event, err := t.reader.ReadEvent()
-	t.readFailed(nil, err)
+	t.readFailed(context.Background(), err)
 	return event, err
 }
 
@@ -169,7 +164,7 @@ func (t *arbitratingFailureReportingTransport) ArbitrationSendsSource() bool {
 
 func (t *arbitratingFailureReportingTransport) ReadByteWithEscape() (byte, bool, error) {
 	value, escaped, err := t.raw.ReadByteWithEscape()
-	t.readFailed(nil, err)
+	t.readFailed(context.Background(), err)
 	return value, escaped, err
 }
 
@@ -233,7 +228,7 @@ type enhancedStreamFailureReportingTransport struct {
 
 func (t *enhancedStreamFailureReportingTransport) ReadEventWithRawSymbol() (StreamEvent, byte, bool, error) {
 	event, symbol, present, err := t.raw.ReadEventWithRawSymbol()
-	t.readFailed(nil, err)
+	t.readFailed(context.Background(), err)
 	return event, symbol, present, err
 }
 
