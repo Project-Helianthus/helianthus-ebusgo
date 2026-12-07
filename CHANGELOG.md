@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Let hosts canonicalize transport protocol names with
+  `engine.CanonicalTransportProtocol` and check responder emission from
+  transport settings with `engine.ResponderEmission`.
+
 - Let adapter-direct drivers share an `adaptermux.Carry` across transport
   generations to keep lifetime transaction diagnostics, the V8 shadow total
   and out-of-step memory across rebuilds.
