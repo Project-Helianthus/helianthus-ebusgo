@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an eBUS engine store for active and passive bus observations. Hosts can
+  read the bus summary, recent messages, frame periodicity, protocol specimens,
+  discovery evidence and passive warm-up status.
+
 - Add bounded discovery, identification exchange and protocol specimen stores
   to the eBUS engine, with optional collaborator decisions for strong discovery
   evidence and implemented traffic families.
