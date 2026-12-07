@@ -51,27 +51,28 @@ type escapePairInbound struct {
 }
 
 type escapePairOutbound struct {
-	frame [2]byte
+	frame []byte
 	at    time.Time
 }
 
 // pacedAdapter is a synthetic ENH adapter. A SEND that arrives while the
 // previous symbol is still on the wire is lost. Every accepted SEND is echoed
-// one wire symbol later; oneWay delays each direction of the link.
+// after its wire time plus the link's round trip.
 type pacedAdapter struct {
-	link   escapePairLink
-	symbol time.Duration
-	oneWay time.Duration
-	done   chan struct{}
+	link      escapePairLink
+	symbol    time.Duration
+	roundTrip time.Duration
+	done      chan struct{}
 
 	inbound  chan escapePairInbound
 	outbound chan escapePairOutbound
 
-	// busyUntil, owner and pendingStart belong to the event loop goroutine.
+	// These fields belong to the event loop goroutine.
 	busyUntil    time.Time
 	owner        bool
 	pendingStart *byte
-	afterLead    bool
+	leadEcho     []byte
+	lastWasLead  bool
 
 	mu           sync.Mutex
 	wire         []byte
@@ -80,15 +81,15 @@ type pacedAdapter struct {
 	leadEchoAs   *byte // echoes each lead as this value
 }
 
-func servePacedAdapter(t *testing.T, link escapePairLink, oneWay time.Duration) *pacedAdapter {
+func servePacedAdapter(t *testing.T, link escapePairLink, roundTrip time.Duration) *pacedAdapter {
 	t.Helper()
 	a := &pacedAdapter{
-		link:     link,
-		symbol:   v8classifier.TauWireByte,
-		oneWay:   oneWay,
-		done:     make(chan struct{}),
-		inbound:  make(chan escapePairInbound, 256),
-		outbound: make(chan escapePairOutbound, 1024),
+		link:      link,
+		symbol:    v8classifier.TauWireByte,
+		roundTrip: roundTrip,
+		done:      make(chan struct{}),
+		inbound:   make(chan escapePairInbound, 256),
+		outbound:  make(chan escapePairOutbound, 1024),
 	}
 	t.Cleanup(func() { close(a.done) })
 	go a.readLoop()  // goroutine: synthetic adapter; ends with the test
@@ -112,7 +113,7 @@ func (a *pacedAdapter) readLoop() {
 		for _, b := range buf[:max(n, 0)] {
 			message, ok, feedErr := parser.Feed(b)
 			if feedErr == nil && ok && message.Kind == transport.ENHMessageFrame {
-				a.inbound <- escapePairInbound{message: message, at: now.Add(a.oneWay)}
+				a.inbound <- escapePairInbound{message: message, at: now}
 			}
 		}
 		switch {
@@ -133,8 +134,7 @@ func (a *pacedAdapter) eventLoop() {
 		case <-a.done:
 			return
 		case in := <-a.inbound:
-			time.Sleep(time.Until(in.at))
-			a.handle(in.message)
+			a.handle(in)
 		case <-ticker.C:
 			a.tick()
 		}
@@ -148,7 +148,7 @@ func (a *pacedAdapter) writeLoop() {
 			return
 		case out := <-a.outbound:
 			time.Sleep(time.Until(out.at))
-			frame := out.frame[:]
+			frame := out.frame
 			for len(frame) > 0 {
 				n, err := a.link.Write(frame)
 				frame = frame[max(n, 0):]
@@ -162,59 +162,69 @@ func (a *pacedAdapter) writeLoop() {
 	}
 }
 
-func (a *pacedAdapter) send(command transport.ENHCommand, data byte, after time.Duration) {
-	a.outbound <- escapePairOutbound{frame: transport.EncodeENH(command, data), at: time.Now().Add(after + a.oneWay)}
+func escapePairReply(command transport.ENHCommand, data byte, at time.Time) escapePairOutbound {
+	frame := transport.EncodeENH(command, data)
+	return escapePairOutbound{frame: frame[:], at: at}
 }
 
-func (a *pacedAdapter) handle(message transport.ENHMessage) {
+func (a *pacedAdapter) handle(in escapePairInbound) {
+	message := in.message
 	switch message.Command {
 	case transport.ENHReqInit:
-		a.send(transport.ENHResResetted, message.Data, 0)
+		a.outbound <- escapePairReply(transport.ENHResResetted, message.Data, in.at.Add(a.roundTrip))
 	case transport.ENHReqInfo:
-		a.send(transport.ENHResInfo, 0, 0)
+		a.outbound <- escapePairReply(transport.ENHResInfo, 0, in.at.Add(a.roundTrip))
 	case transport.ENHReqStart:
 		initiator := message.Data
 		a.pendingStart = &initiator
 	case transport.ENHReqSend:
-		now := time.Now()
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if now.Before(a.busyUntil) {
+		if in.at.Before(a.busyUntil) {
 			a.rejected++
 			return
 		}
-		a.busyUntil = now.Add(a.symbol)
+		a.busyUntil = in.at.Add(a.symbol)
 		a.wire = append(a.wire, message.Data)
 		echo := message.Data
 		switch {
-		case a.afterLead && a.suffixEchoAs != nil:
+		case a.lastWasLead && a.suffixEchoAs != nil:
 			echo = *a.suffixEchoAs
 		case message.Data == protocol.SymbolEscape && a.leadEchoAs != nil:
 			echo = *a.leadEchoAs
 		}
-		a.afterLead = message.Data == protocol.SymbolEscape
+		a.lastWasLead = message.Data == protocol.SymbolEscape
 		if message.Data == protocol.SymbolSyn {
 			a.owner = false
 		}
-		a.send(transport.ENHResReceived, echo, a.symbol)
+		out := escapePairReply(transport.ENHResReceived, echo, a.busyUntil.Add(a.roundTrip))
+		if a.leadEcho != nil {
+			// The long link delivers both echoes together once both SENDs
+			// have arrived. Neither reply is available before its wire and
+			// link delay, and the lead cannot release the suffix writer.
+			out.frame = append(a.leadEcho, out.frame...)
+			a.leadEcho = nil
+		} else if a.lastWasLead && a.roundTrip > transport.EscapePendingTimeout {
+			a.leadEcho = out.frame
+			return
+		}
+		a.outbound <- out
 	}
 }
 
 // tick is one idle bus step: a pending START is granted, else a SYN goes out.
 func (a *pacedAdapter) tick() {
-	a.mu.Lock()
-	busy := time.Now().Before(a.busyUntil)
-	a.mu.Unlock()
-	if a.owner || busy {
+	now := time.Now()
+	if a.owner || now.Before(a.busyUntil) {
 		return
 	}
 	if a.pendingStart != nil {
-		a.send(transport.ENHResStarted, *a.pendingStart, 0)
+		a.outbound <- escapePairReply(transport.ENHResStarted, *a.pendingStart, now.Add(a.roundTrip))
 		a.pendingStart = nil
 		a.owner = true
 		return
 	}
-	a.send(transport.ENHResReceived, protocol.SymbolSyn, 0)
+	a.outbound <- escapePairReply(transport.ENHResReceived, protocol.SymbolSyn, now.Add(a.roundTrip))
 }
 
 func (a *pacedAdapter) takeWire() []byte {
@@ -386,9 +396,8 @@ func TestEscapePair_SerialEnsVectorsComplete(t *testing.T) {
 	driveEscapeTelegrams(t, mux, adapter)
 }
 
-// Kills: a suffix held back for the lead's echo without a bound shorter than
-// the decoder cap. Above the cap the echo would come too late for the decoder
-// to keep the lead, so the pair must be sent inside the bound.
+// Kills: a suffix held back until the lead's echo on a long link. The pacing
+// tests below also check the wall-clock release and its decoder margin.
 func TestEscapePair_TCPEnhVectorsComplete(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -398,37 +407,23 @@ func TestEscapePair_TCPEnhVectorsComplete(t *testing.T) {
 		{"round trip above the decoder cap", transport.EscapePendingTimeout + 8*time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			listener, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
+			client, peer := net.Pipe()
+			t.Cleanup(func() { _ = peer.Close() })
+			adapter := servePacedAdapter(t, peer, test.roundTrip)
+			mux := New(Config{Protocol: "enh", ReadTimeout: 20 * time.Millisecond, WriteTimeout: time.Second})
+			mux.ctx, mux.cancel = context.WithCancel(context.Background())
+			setup := transport.NewENHTransport(client, 2*time.Second, mux.cfg.WriteTimeout)
+			mux.upstream = setup
+			t.Cleanup(func() { _ = mux.Close() })
+			features, err := setup.Init(0x01)
+			if err != nil || features != 0x01 {
+				t.Fatalf("INIT = 0x%02X, %v; want 0x01", features, err)
 			}
-			defer func() { _ = listener.Close() }()
-			started := make(chan *pacedAdapter, 1)
-			go func() { // goroutine: ends with the single connection or the listener's close
-				conn, acceptErr := listener.Accept()
-				if acceptErr != nil {
-					close(started)
-					return
-				}
-				t.Cleanup(func() { _ = conn.Close() })
-				started <- servePacedAdapter(t, conn, test.roundTrip/2)
-			}()
-
-			mux := New(Config{
-				Protocol:     "enh",
-				Network:      "tcp",
-				Address:      listener.Addr().String(),
-				ReadTimeout:  20 * time.Millisecond,
-				WriteTimeout: time.Second,
-			})
-			if err := mux.Start(context.Background()); err != nil {
-				t.Fatalf("start: %v", err)
-			}
-			defer func() { _ = mux.Close() }()
-			adapter, ok := <-started
-			if !ok {
-				t.Fatal("mux never connected")
-			}
+			mux.upstreamFeatures.Store(uint32(features))
+			mux.upstream = transport.NewENHTransport(client, mux.cfg.ReadTimeout, mux.cfg.WriteTimeout)
+			mux.wg.Add(2)
+			go mux.readLoop()
+			go mux.sendLoop()
 			driveEscapeTelegrams(t, mux, adapter)
 		})
 	}
