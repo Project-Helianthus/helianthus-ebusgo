@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Read cached ebusd scan results with `engine.ReadEbusdScanResults(ctx, cfg)`
+  using the caller's `engine.TransportConfig`. The operation opens a separate
+  TCP command connection and returns typed rows in response order, including
+  complete rows received before an error. This API supports
+  [ebusreg#653](https://github.com/Project-Helianthus/helianthus-ebusreg/issues/653).
+
 - Serialize passive event delivery with subscription shutdown, including critical
   overflow teardown. Event delivery remains nonblocking.
 
