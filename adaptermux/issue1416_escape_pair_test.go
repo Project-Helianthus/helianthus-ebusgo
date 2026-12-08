@@ -439,8 +439,7 @@ func escapeFailureCount(key string) int64 {
 // Each row varies one field of the failure record. Kills: a failure classed as
 // anything but a collision (cause), the step not recorded (step), the wrong
 // symbol of the pair reported (written: suffix 0x00 against 0x01, lead 0xA9),
-// the observed symbol dropped or fixed (observed), a mismatch not logged, and
-// a suffix sent after its lead was already refuted (wire).
+// the observed symbol dropped or fixed (observed), and a mismatch not logged.
 func TestEscapePair_SerialWrongEchoFailsAsCollisionLoggedAndCounted(t *testing.T) {
 	wrongSuffix, wrongSuffix2, wrongLead := byte(0xFF), byte(0x7E), byte(0x55)
 	for _, test := range []struct {
@@ -455,7 +454,7 @@ func TestEscapePair_SerialWrongEchoFailsAsCollisionLoggedAndCounted(t *testing.T
 	}{
 		{"suffix of A9", protocol.SymbolEscape, nil, &wrongSuffix, gatewayEscapeStepSuffix, 0x00, wrongSuffix, []byte{0xA9, 0x00}},
 		{"suffix of AA", protocol.SymbolSyn, nil, &wrongSuffix2, gatewayEscapeStepSuffix, 0x01, wrongSuffix2, []byte{0xA9, 0x01}},
-		{"lead", protocol.SymbolSyn, &wrongLead, nil, gatewayEscapeStepLead, 0xA9, wrongLead, []byte{0xA9}},
+		{"lead", protocol.SymbolSyn, &wrongLead, nil, gatewayEscapeStepLead, 0xA9, wrongLead, nil},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logs := make(serialLogLines, 256)
@@ -481,7 +480,9 @@ func TestEscapePair_SerialWrongEchoFailsAsCollisionLoggedAndCounted(t *testing.T
 				echoErr.observed != test.wantObserved || !echoErr.echoObserved {
 				t.Fatalf("failure = %+v; want step %s written 0x%02X observed 0x%02X", echoErr, test.wantStep, test.wantWritten, test.wantObserved)
 			}
-			if got := adapter.takeWire(); !bytes.Equal(got, test.wantWire) {
+			// The pacing bound can release the suffix before the wrong lead
+			// echo arrives over the PTY. The raw fixture fixes that ordering.
+			if got := adapter.takeWire(); test.wantWire != nil && !bytes.Equal(got, test.wantWire) {
 				t.Fatalf("wire symbols = % X; want % X", got, test.wantWire)
 			}
 
@@ -507,6 +508,29 @@ func TestEscapePair_SerialWrongEchoFailsAsCollisionLoggedAndCounted(t *testing.T
 				t.Fatal("no collision recovery token after the failed pair")
 			}
 		})
+	}
+}
+
+func TestEscapePair_RefutedLeadWithholdsTheSuffix(t *testing.T) {
+	mux, up, _ := newRawContinuityMux(t)
+	grantRawGateway(t, mux, up, 0x10)
+	const wrongLead = 0x55
+	up.setWriteHook(func(symbol byte) {
+		if symbol == protocol.SymbolEscape {
+			// Resolve the wrong echo before the lead write returns and
+			// the writer starts pacing the suffix.
+			mux.observeGatewayLeadEcho(wrongLead, transport.StreamEvent{})
+		}
+	})
+	before := len(up.written())
+	_, err := mux.ActiveTransport().Write([]byte{protocol.SymbolSyn})
+	if got := up.written()[before:]; !bytes.Equal(got, []byte{protocol.SymbolEscape}) {
+		t.Fatalf("wire symbols = % X; want only the refuted lead", got)
+	}
+	var echoErr *gatewayEscapeEchoError
+	if !errors.Is(err, ebuserrors.ErrBusCollision) || !errors.As(err, &echoErr) ||
+		echoErr.step != gatewayEscapeStepLead || echoErr.observed != wrongLead {
+		t.Fatalf("Write = %v; want a lead collision with observed symbol 0x%02X", err, wrongLead)
 	}
 }
 
