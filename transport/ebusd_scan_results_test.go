@@ -53,7 +53,7 @@ func TestReadEbusdScanResultsResponse(t *testing.T) {
 			client, peer := newScanCommandPipe(t)
 			server := make(chan error, 1)
 			go func() {
-				defer peer.Close()
+				defer func() { _ = peer.Close() }()
 				if err := expectScanResultCommand(peer); err != nil {
 					server <- err
 					return
@@ -97,7 +97,7 @@ func TestReadEbusdScanResultsTimeout(t *testing.T) {
 		defer cancel()
 		server := make(chan error, 1)
 		go func() {
-			defer peer.Close()
+			defer func() { _ = peer.Close() }()
 			if err := expectScanResultCommand(peer); err != nil {
 				server <- err
 				return
@@ -124,7 +124,7 @@ func TestReadEbusdScanResultsCancellation(t *testing.T) {
 	defer cancel()
 	server := make(chan error, 1)
 	go func() {
-		defer peer.Close()
+		defer func() { _ = peer.Close() }()
 		if err := expectScanResultCommand(peer); err != nil {
 			server <- err
 			return
