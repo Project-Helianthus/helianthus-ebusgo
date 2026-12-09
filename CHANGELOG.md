@@ -8,6 +8,9 @@
   complete rows received before an error. This API supports
   [ebusreg#653](https://github.com/Project-Helianthus/helianthus-ebusreg/issues/653).
 
+- Let callers wait for an instance-owned protocol run loop to finish draining
+  requests and exit with `protocol.Bus.Done()`.
+
 - Serialize passive event delivery with subscription shutdown, including critical
   overflow teardown. Event delivery remains nonblocking.
 

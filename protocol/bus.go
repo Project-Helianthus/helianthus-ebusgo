@@ -114,6 +114,7 @@ type Bus struct {
 
 	startMu sync.Mutex
 	started bool
+	done    chan struct{}
 
 	observerFaultMu sync.Mutex
 	observerFault   ObserverFaultSnapshot
@@ -184,12 +185,13 @@ func NewBus(tr transport.RawTransport, config BusConfig, queueCapacity int) *Bus
 		config:             config,
 		queue:              newPriorityQueue(),
 		notify:             make(chan struct{}, 1),
+		done:               make(chan struct{}),
 		outCap:             queueCapacity,
 		unescapedTransport: unescaped,
 	}
 }
 
-// Run starts the queue draining loop.
+// Run starts the queue draining loop asynchronously on the first call.
 func (b *Bus) Run(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -203,8 +205,17 @@ func (b *Bus) Run(ctx context.Context) {
 	b.started = true
 	b.startMu.Unlock()
 
-	// Goroutine exits when ctx.Done() is closed; marks bus closed.
-	go b.runLoop(ctx)
+	go func() {
+		b.runLoop(ctx)
+		close(b.done)
+	}()
+}
+
+// Done returns a stable channel that closes after the run loop returns and
+// all queued requests have been resolved. It can be obtained before Run and
+// stays open indefinitely if Run is never called.
+func (b *Bus) Done() <-chan struct{} {
+	return b.done
 }
 
 // Send enqueues a frame for prioritized sending and waits for the response.
