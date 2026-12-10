@@ -45,7 +45,7 @@ var (
 // byte first; their encoding is not checked. ResponseDelay defaults to 8 ms
 // when not positive and Timing to 5 ms to 30 ms when unset. The answer
 // layout is documented at
-// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus_standard/03-identification.md
+// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus-standard/03-identification.md
 type IdentifyOnlyProfile struct {
 	Name          string
 	Address       byte

@@ -25,7 +25,7 @@ func InvalidFrameAddressTotal() uint64 {
 // ErrInvalidFrameAddress is the sentinel error returned by
 // ValidateFrameAddressing when a frame's (FrameType, src, dst) tuple
 // does not satisfy the Phase C frame-type addressing contract documented
-// in helianthus-docs-ebus/architecture/ebus_standard/12-address-table.md.
+// in helianthus-docs-ebus/architecture/ebus-standard/12-address-table.md.
 //
 // Callers can match via errors.Is(err, protocol.ErrInvalidFrameAddress).
 // The wrapper error always carries a descriptive message naming the

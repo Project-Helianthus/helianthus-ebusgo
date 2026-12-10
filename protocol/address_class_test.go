@@ -4,7 +4,7 @@ import "testing"
 
 // Phase C M-C1: AddressClass enum + AddressClassOf classifier per the
 // docs-owned 256-byte taxonomy in
-// helianthus-docs-ebus/architecture/ebus_standard/12-address-table.md
+// helianthus-docs-ebus/architecture/ebus-standard/12-address-table.md
 // (frozen hash 316baf20ab0d0a64b36613bb8c7604d7570fecc01071daca94931029ae82ebec).
 //
 // The enum has exactly 4 classes:

@@ -20,7 +20,7 @@ const (
 
 // FrameType classifies a frame by the kind of its destination (see
 // FrameTypeForTarget). For the address classes see the public address table:
-// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus_standard/12-address-table.md
+// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus-standard/12-address-table.md
 type FrameType uint8
 
 const (
