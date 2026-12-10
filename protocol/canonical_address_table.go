@@ -3,7 +3,7 @@ package protocol
 // Canonical address table API. All lookups in this file are O(1) via maps
 // derived once from sourceAddressTableV1 at package init. The
 // sourceAddressTableV1 itself is the docs-owned authoritative table from
-// architecture/ebus_standard/12-source-address-table.md (canonical hash
+// architecture/ebus-standard/12-address-table.md (canonical hash
 // e78954445087f63064818ab60a2739b9a6b9bf0ae0147fbe92aac5ac76592103).
 //
 // These lookups replace ad-hoc math+nibble derivations. Math (+5/-5 with

@@ -19,7 +19,7 @@ const (
 	defaultSourceAddressTopTalkerCount        = 8
 	// SourceAddressTableAnchor is the fragment of the source-address table
 	// on the public address table page:
-	// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus_standard/12-address-table.md
+	// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus-standard/12-address-table.md
 	// Select copies it into SourceAddressSelection.TableAnchor.
 	SourceAddressTableAnchor = "#ebus-source-address-table-v1"
 	// SourceAddressTableVersion names the table version the rows in this

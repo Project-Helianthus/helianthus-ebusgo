@@ -8,7 +8,7 @@
 // The normative specification for every decode/encode rule implemented here
 // lives in helianthus-docs-ebus:
 //
-//	architecture/ebus_standard/02-l7-types.md
+//	architecture/ebus-standard/02-l7-types.md
 //
 // Canonical plan SHA-256:
 //
@@ -21,7 +21,7 @@ type ErrorCode string
 
 // DecodeError.Code carries one of these codes; DecodeError.Message carries
 // free-text detail. For the decode and encode rules see
-// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus_standard/02-l7-types.md
+// https://github.com/Project-Helianthus/helianthus-docs-ebus/blob/main/architecture/ebus-standard/02-l7-types.md
 const (
 	// ErrCodeTruncatedPayload means a payload has fewer bytes than its length
 	// contract requires (fixed width, minimum length or declared length). It

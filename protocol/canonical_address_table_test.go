@@ -6,7 +6,7 @@ import "testing"
 // tests verify that companion derivation, source/companion lookup, tier
 // classification, and free-use status are sourced from the docs-owned
 // sourceAddressTableV1
-// (helianthus-docs-ebus/architecture/ebus_standard/12-source-address-table.md)
+// (helianthus-docs-ebus/architecture/ebus-standard/12-address-table.md)
 // rather than from byte-arithmetic guesses with nibble-pattern checks.
 //
 // Vocabulary follows the docs-owned table: "Source" (initiator-capable,

@@ -3,7 +3,7 @@ package protocol
 // AddressClass is the eBUS protocol-layer classification for one of the
 // 256 byte values of an eBUS source/destination field, per the docs-owned
 // taxonomy in
-// helianthus-docs-ebus/architecture/ebus_standard/12-address-table.md
+// helianthus-docs-ebus/architecture/ebus-standard/12-address-table.md
 // (canonical-block hash
 // 316baf20ab0d0a64b36613bb8c7604d7570fecc01071daca94931029ae82ebec).
 //

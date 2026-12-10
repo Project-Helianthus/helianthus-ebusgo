@@ -2,7 +2,7 @@ package protocol
 
 // Companion returns the eBUS companion address (initiator/target pair) for addr,
 // resolved through the docs-owned canonical address table
-// (architecture/ebus_standard/12-source-address-table.md, canonical hash
+// (architecture/ebus-standard/12-address-table.md, canonical hash
 // e78954445087f63064818ab60a2739b9a6b9bf0ae0147fbe92aac5ac76592103).
 // Returns (companion, true) when addr is a canonical source OR canonical
 // companion, else (0, false).
