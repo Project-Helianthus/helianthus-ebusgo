@@ -290,14 +290,14 @@ func watchSemanticClassAllowsProfile(class WatchSemanticClass, profile WatchFres
 
 type WatchCatalog struct {
 	descriptors  map[string]WatchDescriptor
-	ordered      []WatchDescriptor
+	ordered      []string
 	collaborator EngineCollaborator
 }
 
 func NewWatchCatalog(descriptors []WatchDescriptor, collaborator EngineCollaborator) (*WatchCatalog, error) {
 	catalog := &WatchCatalog{
 		descriptors:  make(map[string]WatchDescriptor, len(descriptors)),
-		ordered:      make([]WatchDescriptor, 0, len(descriptors)),
+		ordered:      make([]string, 0, len(descriptors)),
 		collaborator: collaborator,
 	}
 	for _, descriptor := range descriptors {
@@ -310,11 +310,9 @@ func NewWatchCatalog(descriptors []WatchDescriptor, collaborator EngineCollabora
 			return nil, fmt.Errorf("duplicate watch descriptor for %q", key)
 		}
 		catalog.descriptors[key] = normalized
-		catalog.ordered = append(catalog.ordered, normalized)
+		catalog.ordered = append(catalog.ordered, key)
 	}
-	sort.Slice(catalog.ordered, func(i, j int) bool {
-		return catalog.ordered[i].CanonicalKey() < catalog.ordered[j].CanonicalKey()
-	})
+	sort.Strings(catalog.ordered)
 	return catalog, nil
 }
 
@@ -348,8 +346,8 @@ func (catalog *WatchCatalog) Descriptors() []WatchDescriptor {
 		return nil
 	}
 	out := make([]WatchDescriptor, 0, len(catalog.ordered))
-	for _, descriptor := range catalog.ordered {
-		out = append(out, cloneWatchDescriptor(catalog.collaborator, descriptor))
+	for _, canonical := range catalog.ordered {
+		out = append(out, cloneWatchDescriptor(catalog.collaborator, catalog.descriptors[canonical]))
 	}
 	return out
 }
@@ -443,9 +441,16 @@ func (set *WatchActivationSet) ActiveSources(key WatchKey) []WatchActivationSour
 	if set == nil || key == nil {
 		return nil
 	}
+	return set.activeSourcesByCanonical(key.Canonical())
+}
+
+func (set *WatchActivationSet) activeSourcesByCanonical(canonical string) []WatchActivationSource {
+	if set == nil {
+		return nil
+	}
 	set.mu.RLock()
 	defer set.mu.RUnlock()
-	return sortedWatchActivationSources(set.active[key.Canonical()])
+	return sortedWatchActivationSources(set.active[canonical])
 }
 
 func (set *WatchActivationSet) Observe(key WatchKey) WatchObservation {
