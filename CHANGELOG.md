@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reuse validated watch descriptors and canonical keys when registering runtime
+  watches in the shadow cache.
+
 - Read cached ebusd scan results with `engine.ReadEbusdScanResults(ctx, cfg)`
   using the caller's `engine.TransportConfig`. The operation opens a separate
   TCP command connection and returns typed rows in response order, including

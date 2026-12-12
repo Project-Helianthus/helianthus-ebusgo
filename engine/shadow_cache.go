@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"container/list"
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -676,149 +675,6 @@ func (cache *ShadowCache) RefreshActivations() {
 	cache.touchLocked(cache.now())
 }
 
-// BootstrapRuntimeDescriptor registers a descriptor/source pair into the runtime
-// catalog+activation graph so shadow reads/writes can participate for keys that
-// were discovered after cache construction.
-func (cache *ShadowCache) BootstrapRuntimeDescriptor(descriptor WatchDescriptor, sources ...WatchActivationSource) error {
-	if cache == nil {
-		return fmt.Errorf("shadow cache unavailable")
-	}
-
-	// cache.catalog is replaced under cache.mu. Copy the collaborator before
-	// normalizing so a concurrent bootstrap does not race that pointer.
-	cache.mu.Lock()
-	collaborator := cache.collaborator()
-	cache.mu.Unlock()
-	normalized, err := normalizeWatchDescriptor(collaborator, descriptor)
-	if err != nil {
-		return err
-	}
-	if normalized.Key == nil {
-		return fmt.Errorf("shadow runtime bootstrap missing key")
-	}
-
-	activationSources := dedupeWatchActivationSources(sources)
-	if len(activationSources) == 0 {
-		activationSources = []WatchActivationSource{WatchActivationSourcePoller}
-	}
-
-	canonical := normalized.CanonicalKey()
-
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-
-	currentCatalog := cache.catalog
-	currentActivations := cache.activations
-	if existing, ok := currentCatalog.DescriptorByCanonical(canonical); ok {
-		if shouldUpgradeRuntimeDescriptor(existing, normalized) {
-			descriptors := currentCatalog.Descriptors()
-			for i, stored := range descriptors {
-				if stored.CanonicalKey() == canonical {
-					descriptors[i] = normalized
-					break
-				}
-			}
-
-			updatedCatalog, err := NewWatchCatalog(descriptors, cache.collaborator())
-			if err != nil {
-				return err
-			}
-			updatedActivations, err := bootstrapRuntimeActivationSet(updatedCatalog, currentActivations, canonical, activationSources)
-			if err != nil {
-				return err
-			}
-
-			cache.catalog = updatedCatalog
-			cache.activations = updatedActivations
-			if entry := cache.entries[canonical]; entry != nil {
-				entry.descriptor = normalized
-			}
-			footprint := cache.staticPinnedFootprint()
-			cache.pinnedBudgetDegraded.Store(footprint > cache.staticPinnedBudget())
-			cache.syncAllPinsLocked()
-			cache.touchLocked(cache.now())
-			return nil
-		}
-
-		existingSources := currentActivations.ActiveSources(normalized.Key)
-		sourceAdded := false
-		for _, source := range activationSources {
-			if !watchActivationSourcesContain(existingSources, source) {
-				sourceAdded = true
-				existingSources = append(existingSources, source)
-			}
-			if err := currentActivations.Activate(source, normalized.Key); err != nil {
-				return err
-			}
-		}
-		if !sourceAdded {
-			return nil
-		}
-		footprint := cache.staticPinnedFootprint()
-		cache.pinnedBudgetDegraded.Store(footprint > cache.staticPinnedBudget())
-		cache.syncAllPinsLocked()
-		cache.touchLocked(cache.now())
-		return nil
-	}
-
-	descriptors := currentCatalog.Descriptors()
-	descriptors = append(descriptors, normalized)
-	updatedCatalog, err := NewWatchCatalog(descriptors, cache.collaborator())
-	if err != nil {
-		return err
-	}
-	updatedActivations, err := bootstrapRuntimeActivationSet(updatedCatalog, currentActivations, canonical, activationSources)
-	if err != nil {
-		return err
-	}
-
-	cache.catalog = updatedCatalog
-	cache.activations = updatedActivations
-	footprint := cache.staticPinnedFootprint()
-	cache.pinnedBudgetDegraded.Store(footprint > cache.staticPinnedBudget())
-	cache.syncAllPinsLocked()
-	cache.touchLocked(cache.now())
-
-	return nil
-}
-
-func shouldUpgradeRuntimeDescriptor(existing, incoming WatchDescriptor) bool {
-	if existing.DecoderID != runtimeDescriptorDecoderPassiveFallback {
-		return false
-	}
-	return incoming.DecoderID != runtimeDescriptorDecoderPassiveFallback
-}
-
-func watchActivationSourcesContain(sources []WatchActivationSource, target WatchActivationSource) bool {
-	for _, source := range sources {
-		if source == target {
-			return true
-		}
-	}
-	return false
-}
-
-func bootstrapRuntimeActivationSet(
-	updatedCatalog *WatchCatalog,
-	currentActivations *WatchActivationSet,
-	canonical string,
-	activationSources []WatchActivationSource,
-) (*WatchActivationSet, error) {
-	updatedActivations := NewWatchActivationSet(updatedCatalog)
-	for _, stored := range updatedCatalog.Descriptors() {
-		mergedSources := currentActivations.ActiveSources(stored.Key)
-		if stored.CanonicalKey() == canonical {
-			mergedSources = append(mergedSources, activationSources...)
-		}
-		for _, source := range dedupeWatchActivationSources(mergedSources) {
-			if err := updatedActivations.Activate(source, stored.Key); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return updatedActivations, nil
-}
-
 func (cache *ShadowCache) CompactOnce() time.Duration {
 	if cache == nil {
 		return 0
@@ -919,19 +775,20 @@ func (cache *ShadowCache) staticPinnedBudget() int {
 }
 
 func (cache *ShadowCache) staticPinnedFootprint() int {
-	if cache == nil || cache.catalog == nil {
+	if cache == nil || cache.catalog == nil || cache.activations == nil {
 		return 0
 	}
+	activations := cache.activations
+	activations.mu.RLock()
+	defer activations.mu.RUnlock()
 	total := 0
-	for _, descriptor := range cache.catalog.Descriptors() {
-		if descriptor.Key == nil || descriptor.FreshnessProfile == WatchFreshnessProfileDebug {
+	for canonical, sources := range activations.active {
+		if _, active := sources[WatchActivationSourcePoller]; !active {
 			continue
 		}
-		for _, source := range cache.activations.ActiveSources(descriptor.Key) {
-			if source == WatchActivationSourcePoller {
-				total++
-				break
-			}
+		descriptor, exists := cache.catalog.descriptors[canonical]
+		if exists && descriptor.Key != nil && descriptor.FreshnessProfile != WatchFreshnessProfileDebug {
+			total++
 		}
 	}
 	return total
@@ -1035,7 +892,7 @@ func (cache *ShadowCache) syncEntryPinLocked(entry *shadowEntry) {
 	if entry == nil || entry.descriptor.Key == nil {
 		return
 	}
-	sources := cache.activations.ActiveSources(entry.descriptor.Key)
+	sources := cache.activations.activeSourcesByCanonical(entry.canonicalKey)
 	desired := cache.desiredPinClass(entry.descriptor.Key, entry.descriptor, sources)
 	if desired == shadowPinClassStatic && cache.pinnedBudgetDegraded.Load() {
 		desired = shadowPinClassNone
