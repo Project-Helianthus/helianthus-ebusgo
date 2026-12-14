@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -104,6 +105,11 @@ func TestOpenTransportFileTypeOutsideDev(t *testing.T) {
 
 func checkOpenTransportEndpoint(t *testing.T, tc openTransportEndpoint) {
 	t.Helper()
+	checkOpenTransportEndpointUsing(t, tc, OpenTransport)
+}
+
+func checkOpenTransportEndpointUsing(t *testing.T, tc openTransportEndpoint, open func(context.Context, Config) (transport.RawTransport, func() error, error)) {
+	t.Helper()
 	config, err := normalizeTransportConfig(tc.config)
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +148,7 @@ func checkOpenTransportEndpoint(t *testing.T, tc openTransportEndpoint) {
 		}
 		return conn, nil
 	}
-	tr, closeFn, err := OpenTransport(ctx, Config{TransportConfig: tc.config})
+	tr, closeFn, err := open(ctx, Config{TransportConfig: tc.config})
 	if want == nil {
 		wantErr := fmt.Sprintf("gateway transport unsupported protocol %q: %v", tc.protocol, ebuserrors.ErrInvalidPayload)
 		checkOpenTransportError(t, tr, closeFn, err, wantErr, ebuserrors.ErrInvalidPayload)
@@ -276,7 +282,10 @@ func TestOpenTransportPreset(t *testing.T) {
 				return nil, nil
 			},
 		}}
-		got, closeFn, err := OpenTransport(context.Background(), cfg)
+		got, closeFn, err := OpenTransportWithENHConnWrapper(context.Background(), cfg, func(net.Conn) net.Conn {
+			t.Fatal("wrapper called for preset transport")
+			return nil
+		})
 		if !bytes.Equal(tr.features, []byte{1}) || tr.closes != 0 {
 			t.Fatalf("preset initialized with %x and closed %d times, want [01] and 0", tr.features, tr.closes)
 		}
@@ -387,6 +396,182 @@ func checkOpenTransportError(t *testing.T, tr transport.RawTransport, closeFn fu
 	if tr != nil || closeFn != nil || err == nil || err.Error() != want || !errors.Is(err, cause) {
 		t.Fatalf("OpenTransport = (%v, %v, %v), want (nil, nil, %q) wrapping %v", tr, closeFn != nil, err, want, cause)
 	}
+}
+
+func TestOpenTransportWithENHConnWrapperPipe(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply transport.ENHCommand
+	}{
+		{"success", transport.ENHResResetted},
+		{"failed initialization", transport.ENHResErrorHost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			peerResult := make(chan error, 1)
+			go func() { peerResult <- exchangeOpenTransportInit(peer, transport.EncodeENH(tc.reply, 1)) }()
+
+			const dialTimeout = time.Second
+			const scanTimeout = 2 * time.Second
+			const writeTimeout = 3 * time.Second
+			const address = "127.0.0.1:19001"
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var dials, wraps int
+			wrapped := &openTransportWrapper{Conn: conn}
+			cfg := Config{ScanRequestTimeout: scanTimeout, TransportConfig: TransportConfig{
+				Address:      "enh://" + address,
+				DialTimeout:  dialTimeout,
+				ReadTimeout:  time.Millisecond,
+				WriteTimeout: writeTimeout,
+				Dial: func(gotCtx context.Context, network, gotAddress string, timeout time.Duration) (net.Conn, error) {
+					dials++
+					if gotCtx != ctx || network != "tcp" || gotAddress != address || timeout != dialTimeout {
+						t.Fatalf("dial received (%v, %q, %q, %v)", gotCtx, network, gotAddress, timeout)
+					}
+					return conn, nil
+				},
+			}}
+			start := time.Now()
+			tr, closeFn, err := OpenTransportWithENHConnWrapper(ctx, cfg, func(got net.Conn) net.Conn {
+				wraps++
+				if got != conn || dials != 1 {
+					t.Fatalf("wrapper received %v after %d dials, want the established connection after one dial", got, dials)
+				}
+				return wrapped
+			})
+			end := time.Now()
+			if peerErr := <-peerResult; peerErr != nil {
+				t.Fatal(peerErr)
+			}
+			if dials != 1 || wraps != 1 || wrapped.writes != 1 {
+				t.Fatalf("got %d dials, %d wraps and %d writes through wrapper, want one each", dials, wraps, wrapped.writes)
+			}
+			for _, deadline := range []struct {
+				name string
+				got  time.Time
+				want time.Duration
+			}{
+				{"read", wrapped.readDeadline, scanTimeout},
+				{"write", wrapped.writeDeadline, writeTimeout},
+			} {
+				if deadline.got.Before(start.Add(deadline.want)) || deadline.got.After(end.Add(deadline.want)) {
+					t.Errorf("%s deadline = %s after start, want %s from the time of the operation", deadline.name, deadline.got.Sub(start), deadline.want)
+				}
+			}
+			if tc.reply == transport.ENHResErrorHost {
+				checkOpenTransportError(t, tr, closeFn, err, "gateway transport init failed: enh init host error 0x01: "+ebuserrors.ErrAdapterHostError.Error(), ebuserrors.ErrAdapterHostError)
+				var failure *HandshakeFailure
+				if !errors.As(err, &failure) || failure.Outcome.Attempts != 1 || !reflect.DeepEqual(failure.Outcome.Payloads, []string{"adapter_host_error"}) {
+					t.Fatalf("expected one failed INIT attempt with an adapter host error, got %v", err)
+				}
+			} else {
+				if _, ok := tr.(*transport.ENHTransport); !ok || closeFn == nil || err != nil || wrapped.closes != 0 {
+					t.Fatalf("open = (%T, %t, %v), wrapper closes = %d", tr, closeFn != nil, err, wrapped.closes)
+				}
+				if err := closeFn(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tr.Write([]byte{0}); !errors.Is(err, ebuserrors.ErrTransportClosed) {
+					t.Fatalf("write after returned close = %v, want ErrTransportClosed", err)
+				}
+			}
+			if wrapped.closes != 1 {
+				t.Fatalf("wrapper closed %d times, want one", wrapped.closes)
+			}
+			if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("peer read after close = %v, want EOF", err)
+			}
+		})
+	}
+}
+
+func TestOpenTransportWithENHConnWrapperCanceledDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dials := 0
+	cfg := Config{TransportConfig: TransportConfig{Dial: func(gotCtx context.Context, _, _ string, _ time.Duration) (net.Conn, error) {
+		dials++
+		if gotCtx != ctx || gotCtx.Err() != context.Canceled {
+			t.Fatalf("dial received %v, want the canceled caller context", gotCtx)
+		}
+		return nil, gotCtx.Err()
+	}}}
+	tr, closeFn, err := OpenTransportWithENHConnWrapper(ctx, cfg, unexpectedOpenTransportWrapper(t))
+	checkOpenTransportError(t, tr, closeFn, err, "gateway transport dial failed: context canceled", context.Canceled)
+	if dials != 1 || OpenFailureClass(err) != "canceled" {
+		t.Fatalf("dials = %d, class = %q, want one dial and canceled", dials, OpenFailureClass(err))
+	}
+}
+
+func TestOpenTransportWithENHConnWrapperBypass(t *testing.T) {
+	for _, tc := range []openTransportEndpoint{
+		{"ENS overrides ENH over TCP", TransportConfig{Protocol: TransportENH, Address: " ENS://127.0.0.1:19002 "}, TransportENH, "tcp", "127.0.0.1:19002"},
+		{"ENS over Unix", TransportConfig{Address: "ens:///var/run/ebusd/ebusd.socket"}, TransportENH, "unix", "/var/run/ebusd/ebusd.socket"},
+		{"explicit ENS", TransportConfig{Protocol: TransportENS, Address: "127.0.0.1:19002", Network: "tcp"}, TransportENS, "tcp", "127.0.0.1:19002"},
+		{"UDP plain", TransportConfig{Address: "udp-plain://127.0.0.1:19001"}, TransportUDPPlain, "udp", "127.0.0.1:19001"},
+		{"TCP plain overrides ENH", TransportConfig{Protocol: TransportENH, Address: "tcp-plain://127.0.0.1:19001"}, TransportTCPPlain, "tcp", "127.0.0.1:19001"},
+		{"ebusd TCP", TransportConfig{Address: "ebusd-tcp://127.0.0.1:19001"}, TransportEbusdTCP, "tcp", "127.0.0.1:19001"},
+		{"direct adapter", TransportConfig{Address: "adapter-direct://127.0.0.1:19001"}, TransportAdapterDirect, "tcp", "127.0.0.1:19001"},
+		{"serial adapter", TransportConfig{Address: "enh:" + testSerialDevice}, TransportAdapterDirect, TransportNetworkSerial, testSerialDevice},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkOpenTransportEndpointUsing(t, tc, func(ctx context.Context, cfg Config) (transport.RawTransport, func() error, error) {
+				return OpenTransportWithENHConnWrapper(ctx, cfg, unexpectedOpenTransportWrapper(t))
+			})
+		})
+	}
+}
+
+func unexpectedOpenTransportWrapper(t *testing.T) func(net.Conn) net.Conn {
+	t.Helper()
+	return func(net.Conn) net.Conn {
+		t.Fatal("unexpected connection wrapper call")
+		return nil
+	}
+}
+
+func exchangeOpenTransportInit(peer net.Conn, reply [2]byte) error {
+	var request [2]byte
+	if _, err := io.ReadFull(peer, request[:]); err != nil {
+		return err
+	}
+	if want := transport.EncodeENH(transport.ENHReqInit, 1); request != want {
+		return fmt.Errorf("INIT request = %x, want %x", request, want)
+	}
+	_, err := peer.Write(reply[:])
+	return err
+}
+
+type openTransportWrapper struct {
+	net.Conn
+	readDeadline, writeDeadline time.Time
+	writes, closes              int
+}
+
+func (c *openTransportWrapper) Write(p []byte) (int, error) {
+	c.writes++
+	return c.Conn.Write(p)
+}
+
+func (c *openTransportWrapper) SetReadDeadline(deadline time.Time) error {
+	c.readDeadline = deadline
+	return c.Conn.SetReadDeadline(deadline)
+}
+
+func (c *openTransportWrapper) SetWriteDeadline(deadline time.Time) error {
+	c.writeDeadline = deadline
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *openTransportWrapper) Close() error {
+	c.closes++
+	return c.Conn.Close()
 }
 
 type openTransportConn struct {

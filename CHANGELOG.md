@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Let callers decorate an engine-dialed ENH connection before INIT with
+  `engine.OpenTransportWithENHConnWrapper`, while the engine handles dialing,
+  TCP setup, and connection cleanup.
+
 - Reuse validated watch descriptors and canonical keys when registering runtime
   watches in the shadow cache.
 

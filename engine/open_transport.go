@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"time"
 
 	"github.com/Project-Helianthus/helianthus-ebusgo/transport"
@@ -13,6 +14,25 @@ import (
 // When cfg.Transport is set, it initializes and returns that transport.
 // The returned close function closes the transport.
 func OpenTransport(ctx context.Context, cfg Config) (transport.RawTransport, func() error, error) {
+	return openTransport(ctx, cfg, nil)
+}
+
+// OpenTransportWithENHConnWrapper opens and initializes a transport like
+// OpenTransport. For an engine-dialed ENH endpoint it calls wrap once after
+// a successful dial and TCP setup, before INIT. ENS endpoints (including
+// ens:// URIs that use ENH framing), other protocols, and a supplied
+// cfg.Transport bypass wrap. Pass the original endpoint settings so the
+// opener can distinguish ENS URIs before normalization.
+//
+// A nil wrap leaves the connection unchanged. Otherwise wrap must return a
+// non-nil net.Conn over the supplied connection and forward deadlines and
+// Close to it. The engine owns the connection and closes through the wrapper
+// if initialization fails or the caller invokes the returned close function.
+func OpenTransportWithENHConnWrapper(ctx context.Context, cfg Config, wrap func(net.Conn) net.Conn) (transport.RawTransport, func() error, error) {
+	return openTransport(ctx, cfg, wrap)
+}
+
+func openTransport(ctx context.Context, cfg Config, wrap func(net.Conn) net.Conn) (transport.RawTransport, func() error, error) {
 	if cfg.Transport != nil {
 		if err := initTransportIfSupported(cfg.Transport); err != nil {
 			return nil, nil, err
@@ -38,6 +58,14 @@ func OpenTransport(ctx context.Context, cfg Config) (transport.RawTransport, fun
 	conn, err := dial(ctx, config.Network, config.Address, config.DialTimeout)
 	if err != nil {
 		return nil, nil, fmt.Errorf("gateway transport dial failed: %w", err)
+	}
+
+	if wrap != nil && config.Protocol == TransportENH && !hasENSEndpointScheme(cfg.TransportConfig.Address) {
+		// The ENH constructor's TCP setup requires the concrete connection.
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.SetNoDelay(true)
+		}
+		conn = wrap(conn)
 	}
 
 	transportLayer, err := transportFromConn(config.Protocol, conn, config.ReadTimeout, config.WriteTimeout)

@@ -139,6 +139,13 @@ func canonicalTransportProtocol(protocol TransportProtocol) TransportProtocol {
 	}
 }
 
+// hasENSEndpointScheme identifies an ENS URI before endpoint normalization
+// maps its network form to ENH framing.
+func hasENSEndpointScheme(address string) bool {
+	scheme, _, ok := strings.Cut(strings.TrimSpace(address), "://")
+	return ok && strings.EqualFold(scheme, "ens")
+}
+
 func passiveObserveFirstDirectAdapterEndpoint(network, address string) bool {
 	if strings.ToLower(strings.TrimSpace(network)) != "tcp" {
 		return false
