@@ -90,8 +90,11 @@ for setup in ENS ENH UDP TCP; do
     --output-dir results-session-a \
     --transports "$setup" --hardware-setup "setup-$(echo "$setup" | tr A-Z a-z)" \
     --session-id session-a --candidate candidate-a --target ha-addon \
-    --start-gateway ... --stop-gateway ... --start-ebusd ... --stop-ebusd ... \
-    --smoke-command ... \
+    --start-gateway scripts/adaptermux_v2_addon_gateway_started.sh \
+    --stop-gateway scripts/adaptermux_v2_addon_stop.sh \
+    --start-ebusd scripts/adaptermux_v2_addon_client_started.sh \
+    --stop-ebusd scripts/adaptermux_v2_addon_stop.sh \
+    --smoke-command "python3 scripts/adaptermux_v2_smoke.py" \
     --mux-enh-addr ... --ebusd-command-addr ... \
     --workload-initiator-addr f7 --workload-target-addr 15
 done
@@ -191,17 +194,68 @@ not answer), the client is not started and the cell fails with
 
 The runner judges a cell with the command given as `--smoke-command`. It gets
 the cell in the `MATRIX_*` variables above and in `MATRIX_CASE_ID`,
-`MATRIX_CASE_DIR`, `MATRIX_CONFIG_DIR`, `MATRIX_LOG_DIR` and
-`MATRIX_EBUSD_COMMAND_ADDR` (the value of `--ebusd-command-addr`; a value
-exported in the runner's environment that differs from the option stops the
-runner at start). The runner passes its own environment on to the command.
-Exit status 0 passes; every other status fails the cell.
+`MATRIX_SUITE`, `MATRIX_CASE_KIND`, `MATRIX_TARGET`, `MATRIX_CASE_DIR`,
+`MATRIX_CONFIG_DIR`, `MATRIX_LOG_DIR`, `MATRIX_GATEWAY_TRANSPORT`,
+`MATRIX_EBUSD_TRANSPORT`, `MATRIX_USES_EBUSD` and `MATRIX_SMOKE_READY_FILE`,
+and the runner hands the value of `--ebusd-command-addr` to every cell command
+as `MATRIX_EBUSD_COMMAND_ADDR` (a value exported in the runner's environment
+that differs from the option stops the runner at start). The runner passes its
+own environment on to the command. Exit status 0 passes; every other status
+fails the cell.
 
-The smoke command of this matrix, `scripts/adaptermux_v2_smoke.py`, and the
-add-on target commands (`scripts/adaptermux_v2_addon_*.sh`), which verify the
-gateway and the external client on `--target ha-addon`, are not in this
-repository yet; they follow in a later change. The runner reaches the gateway
-only over the network, through these commands and the two listeners above.
+The smoke command of this matrix is
+[`scripts/adaptermux_v2_smoke.py`](../../scripts/adaptermux_v2_smoke.py)
+(Python 3, standard library only). It reads a running gateway over HTTP:
+`/portal/api/v1/bus/observability`, `/metrics`, `/debug/vars`, `/graphql` and
+`/mcp`. It only reads. For the cells with a semantic record (AD10, DS01,
+ES01) it compares the GraphQL root `system` with the eBUS driver's member
+`query.system` of the namespace `ebusreg`, which it finds with
+`driver_namespaces_list` and `driver_members_list` and reads with
+`driver_member_get`. It writes `smoke_evidence.json` into the case directory.
+
+Export these before the run; the runner passes them on:
+
+| Variable | Meaning |
+|---|---|
+| `MATRIX_GATEWAY_BASE_URL` | base URL of the gateway (required unless every surface has its own URL) |
+| `MATRIX_BUS_OBSERVABILITY_URL`, `MATRIX_METRICS_URL`, `MATRIX_DEBUG_VARS_URL`, `MATRIX_GRAPHQL_URL`, `MATRIX_MCP_URL` | URL of one surface, instead of the base URL |
+| `MATRIX_EXTERNAL_WRITE_POLICY` | write policy the gateway must report: `invalidate_only`, `record_only` or `record_and_invalidate` |
+| `MATRIX_SMOKE_WINDOW_SEC`, `MATRIX_SMOKE_POLL_SEC`, `MATRIX_SMOKE_HTTP_TIMEOUT_SEC` | case window (default 60), pause between readings (3) and HTTP timeout (10) |
+
+| Exit | Meaning |
+|---|---|
+| 0 | pass |
+| 1 | fail |
+| 2 | usage error: missing or invalid context |
+| 3 | refused: a cell this command cannot judge |
+| 4 | signal missing: the gateway does not publish a series the check requires |
+
+A measure whose series the gateway does not publish is recorded as not
+measured (`null`) with its reason, never as zero. The gateway does not publish
+the discontinuity, reconnect, contended-selection and retained-bid series, so
+AD04, AD07 and AD09 end with status 4.
+
+## Add-on target commands
+
+On `--target ha-addon` the supervisor starts the gateway and the external
+client, so these commands only verify them. They start and stop nothing, send
+only HTTP GET requests (and the one ebusd line `state`), and read the same
+gateway URL variables as the smoke command, plus `MATRIX_HEALTH_URL` for
+`/portal/api/v1/health`.
+
+| Command | Option | Effect |
+|---|---|---|
+| [`adaptermux_v2_addon_gateway_started.sh`](../../scripts/adaptermux_v2_addon_gateway_started.sh) | `--start-gateway` | waits for the cell's transport class, the proxy listener (mux cells) and startup phase `LIVE_READY` |
+| [`adaptermux_v2_addon_client_started.sh`](../../scripts/adaptermux_v2_addon_client_started.sh) | `--start-ebusd` | waits for the external client: bus symbols reach a session of the proxy listener (mux cells) and ebusd reports an acquired signal |
+| [`adaptermux_v2_addon_stop.sh`](../../scripts/adaptermux_v2_addon_stop.sh) | `--stop-gateway`, `--stop-ebusd` | records the gateway's counters in `gateway_counters_end.json` in the case directory |
+
+`MATRIX_ADDON_WAIT_SEC` (default 60), `MATRIX_ADDON_POLL_SEC` (2) and
+`MATRIX_ADDON_HTTP_TIMEOUT_SEC` (10) set their waits. Each command states its
+exit statuses in its header.
+
+Run the tests of the four commands with
+`python3 scripts/adaptermux_v2_smoke_test.py` and
+`python3 scripts/adaptermux_v2_addon_commands_test.py`; they need no gateway.
 
 ## Write safety
 

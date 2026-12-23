@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Run the check behind each `adaptermux-v2` matrix cell from this repository:
+  `scripts/adaptermux_v2_smoke.py` judges a cell against a running gateway, and
+  `scripts/adaptermux_v2_addon_*.sh` verify the add-on target. The heating
+  system of the semantic record is read from the eBUS driver member
+  `query.system` and compared under the GraphQL names `water_pressure` and
+  `flow_temperature`. A measure whose series the gateway does not publish is
+  recorded as not measured, never as zero.
+
 - The adapter multiplexer clears its INFO cache on every adapter RESETTED, also
   when the connection stays open. A cleared field is read from the adapter on
   the next request, without a second INIT. A request that a reset overtakes ends
