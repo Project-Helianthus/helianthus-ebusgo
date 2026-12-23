@@ -168,6 +168,12 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 	}
 	ctx = context.WithValue(ctx, generationHealthKey{}, health)
 	mux := New(muxCfg)
+	var lossesBefore uint64
+	if carry != nil {
+		lossesBefore = carry.upstreamLossCount()
+		mux.upstreamLost = carry.noteUpstreamLost
+		mux.sharedSessionSeq = &carry.sessionSeq
+	}
 	mux.SetConnectionLostCallback(func() {
 		if health.lossClaimed.CompareAndSwap(false, true) {
 			health.publishLoss(transport.LossTriggerAdapterConnectionLost)
@@ -233,6 +239,9 @@ func OpenAdapterDirect(ctx context.Context, settings *AdapterDirectSettings) (_ 
 		settings.PassiveTransport = passive
 	}
 	opened = true
+	if carry != nil {
+		carry.noteUpstreamConnected(lossesBefore)
+	}
 	return mux.ActiveTransport(), mux, closer, nil
 }
 

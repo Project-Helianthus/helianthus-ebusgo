@@ -1,6 +1,7 @@
 package adaptermux
 
 import (
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -283,6 +284,68 @@ type activeTxnDiag struct {
 	lastClass TxnClass
 }
 
+// The fixed session labels of ActiveTxnSnapshot.SessionDiscontinuities. An
+// external session is labelled with its session number.
+const (
+	SessionLabelGateway = "gateway"
+	SessionLabelPassive = "passive"
+)
+
+// muxCounters are the lifetime counters of one mux. The counts of external
+// sessions live on the sessions, those of the retained bids on the
+// arbitrator and those of the local responder on the responder.
+type muxCounters struct {
+	gatewayBoundaries    atomic.Uint64
+	passiveBoundaries    atomic.Uint64
+	upstreamReconnects   atomic.Uint64
+	contendedGatewayWon  atomic.Uint64
+	contendedExternalWon atomic.Uint64
+	startHandoffs        [256]atomic.Uint64 // indexed by initiator
+}
+
+// countCutSessions counts the boundary of every connected external session
+// when the generation stops serving them.
+func (m *Mux) countCutSessions() {
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	for _, sess := range m.sessions {
+		if !sess.closed.Load() {
+			sess.discontinuities.Add(1)
+		}
+	}
+}
+
+// sessionDiscontinuities must be called without stateMu held.
+func (m *Mux) sessionDiscontinuities() map[string]uint64 {
+	m.passiveMu.Lock()
+	passive := m.passiveCallback != nil
+	m.passiveMu.Unlock()
+	counts := map[string]uint64{SessionLabelGateway: m.counters.gatewayBoundaries.Load()}
+	if passive {
+		counts[SessionLabelPassive] = m.counters.passiveBoundaries.Load()
+	}
+	m.sessionsMu.Lock()
+	defer m.sessionsMu.Unlock()
+	for id, sess := range m.sessions {
+		counts[strconv.FormatUint(id, 10)] = sess.discontinuities.Load()
+	}
+	return counts
+}
+
+// startHandoffCounts returns the initiators with a hand-off, or nil.
+func (m *Mux) startHandoffCounts() map[byte]uint64 {
+	var counts map[byte]uint64
+	for i := range m.counters.startHandoffs {
+		if n := m.counters.startHandoffs[i].Load(); n > 0 {
+			if counts == nil {
+				counts = make(map[byte]uint64)
+			}
+			counts[byte(i)] = n
+		}
+	}
+	return counts
+}
+
 // ActiveTxnSnapshot is an immutable snapshot of the current (or last)
 // gateway active transaction, suitable for logging and test assertions.
 type ActiveTxnSnapshot struct {
@@ -372,6 +435,31 @@ type ActiveTxnSnapshot struct {
 	// UndeliverableStarted counts wire wins retired after cancellation or disconnect.
 	UndeliverableStarted uint64
 
+	// SessionDiscontinuities counts the discontinuity boundaries delivered to
+	// each consumer session: SessionLabelGateway, SessionLabelPassive while a
+	// passive consumer is attached, and the number of every connected external
+	// session. A session without one has a zero entry. An adapter reset or
+	// connection interruption is one boundary.
+	SessionDiscontinuities map[string]uint64
+	// UpstreamReconnects counts completed reconnects of the adapter
+	// connection. A replacement of the whole generation is counted by the
+	// Carry, not by the replacement mux.
+	UpstreamReconnects uint64
+	// ContendedSelectionsGatewayWon and ContendedSelectionsExternalWon count
+	// the SYN selections at which a gateway bid and an external session's bid
+	// competed, by the side that won.
+	ContendedSelectionsGatewayWon  uint64
+	ContendedSelectionsExternalWon uint64
+	// RetainedBidsGranted and RetainedBidsNotGranted count, by how they
+	// ended, the bids a selection kept queued when another bid won.
+	RetainedBidsGranted    uint64
+	RetainedBidsNotGranted uint64
+	// StartHandoffs counts the START requests written to the adapter for each
+	// initiator. Nil until the first one.
+	StartHandoffs map[byte]uint64
+	// Responder holds the local responder counters.
+	Responder ResponderDiag
+
 	// ActiveArbitrationHoldReason is the reason this mux holds active
 	// arbitration for ("adapter_out_of_step"), or "" when not held.
 	ActiveArbitrationHoldReason string
@@ -404,8 +492,12 @@ type ActiveTxnSnapshot struct {
 // between the struct copy and the atomic loads, producing mixed-epoch
 // results (e.g. ID from txn N with bytesRead from txn N+1).
 func (m *Mux) ActiveTxnSnapshot() ActiveTxnSnapshot {
+	// Read before stateMu: these take sessionsMu and the responder's lock.
+	discontinuities := m.sessionDiscontinuities()
+	responderCounts := m.ResponderDiagnostics()
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
+	m.settleSelectedBidLocked()
 	wp := make([]byte, m.activeTxn.writePrefixLen)
 	copy(wp, m.activeTxn.writePrefix[:m.activeTxn.writePrefixLen])
 	rp := make([]byte, m.activeTxn.readPrefixLen)
@@ -445,6 +537,14 @@ func (m *Mux) ActiveTxnSnapshot() ActiveTxnSnapshot {
 		BytesDeliveredToActive:             m.activeTxn.bytesDeliveredToActive.Load(),
 		AbsorbResetTotal:                   m.absorbResetTotal.Load(),
 		UndeliverableStarted:               m.undeliverableStarted.Load(),
+		SessionDiscontinuities:             discontinuities,
+		UpstreamReconnects:                 m.counters.upstreamReconnects.Load(),
+		ContendedSelectionsGatewayWon:      m.counters.contendedGatewayWon.Load(),
+		ContendedSelectionsExternalWon:     m.counters.contendedExternalWon.Load(),
+		RetainedBidsGranted:                m.arb.retainedGranted.Load(),
+		RetainedBidsNotGranted:             m.arb.retainedNotGranted.Load(),
+		StartHandoffs:                      m.startHandoffCounts(),
+		Responder:                          responderCounts,
 		ActiveArbitrationHoldReason:        m.ActiveArbitrationHoldReason(),
 		OutOfStepDetections:                m.step.detections,
 		AdapterLinkResets:                  m.step.linkResets,
