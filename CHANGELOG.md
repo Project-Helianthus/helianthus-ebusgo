@@ -10,6 +10,12 @@
   `flow_temperature`. A measure whose series the gateway does not publish is
   recorded as not measured, never as zero.
 
+- The adapter multiplexer clears its INFO cache on every adapter RESETTED, also
+  when the connection stays open. A cleared field is read from the adapter on
+  the next request, without a second INIT. A request that a reset overtakes ends
+  at the RESETTED boundary (`ErrAdapterReset` on the active transport).
+  `Mux.CachedInfo` returns an error for a cleared field until it was read again.
+
 - Plan and run the `adaptermux-v2` adapter conformance matrix (173 cells) from
   this repository with `cmd/matrix-runner`. `scripts/transport_gate.sh` now
   reads that matrix report (`index.json`) from `TRANSPORT_MATRIX_REPORT`, names

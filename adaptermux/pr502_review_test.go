@@ -630,7 +630,8 @@ func (b *blackholeMockTransport) Close() error                { return nil }
 //   TestPopulateInfoCache                             (info_cache_test.go)
 //   TestCachedInfo_ReturnsCopy                        (info_cache_test.go)
 //   Rationale: INFO cache is populated once at connect, serves
-//   startup snapshots. See doc comment on populateInfoCache.
+//   startup snapshots until a reset or reconnect. See doc comment on
+//   populateInfoCache.
 
 // =======================================================================
 // PR502 Runtime Soak Followup: gatewayTxnActive + EscapeAware

@@ -570,10 +570,16 @@ type Mux struct {
 	activeSendCh chan sendRequest
 	activeCh     chan activeEvent // capacity 4096: unified byte+error channel (FIFO ordered)
 
-	// INFO cache — populated once after INIT, served to active path
-	// and sessions without hitting the upstream transport's readMu.
+	// INFO cache — populated after INIT, served to active path and sessions
+	// without hitting the upstream transport's readMu. Every RESETTED empties
+	// it (info_read.go). infoCacheMu guards all of these.
 	infoCacheMu sync.RWMutex
 	infoCache   map[transport.AdapterInfoID][]byte
+	// infoCleared holds the fields a reset removed and nobody read since.
+	infoCleared  map[transport.AdapterInfoID]bool
+	infoResets   uint64    // RESETTED frames seen on the adapter stream
+	infoLink     *infoLink // current connection, nil while there is none
+	infoInFlight *infoRead // open INFO exchange
 
 	// Passive path callback (set via SetPassiveCallback).
 	// The callback must NOT call back into Mux methods (re-entrancy hazard).
@@ -1187,7 +1193,7 @@ func (m *Mux) connect() error {
 	// The parser-state concern is theoretical: RequestInfo holds readMu
 	// exclusively and the readLoop hasn't started, so no bus bytes arrive
 	// during the setup phase. After INFO completes, the parser is clean.
-	newTransport := func(readTimeout time.Duration) transport.RawTransport {
+	newTransport := func(conn net.Conn, readTimeout time.Duration) transport.RawTransport {
 		switch m.cfg.Protocol {
 		case "ens":
 			return transport.NewENSTransport(conn, readTimeout, m.cfg.WriteTimeout)
@@ -1199,7 +1205,7 @@ func (m *Mux) connect() error {
 	}
 
 	const infoTimeout = 2 * time.Second
-	setupTr := newTransport(infoTimeout)
+	setupTr := newTransport(conn, infoTimeout)
 	if setupTr == nil {
 		_ = conn.Close()
 		return fmt.Errorf("adaptermux: unsupported protocol %q (expected \"enh\" or \"ens\")", m.cfg.Protocol)
@@ -1288,7 +1294,11 @@ func (m *Mux) connect() error {
 	// RequestInfo needs the longer setup timeout, but steady-state
 	// readLoop timing drives quiet-bus arbitration progress and must
 	// continue honoring cfg.ReadTimeout.
-	m.upstream = newTransport(m.cfg.ReadTimeout)
+	link := &infoLink{Conn: conn, mux: m}
+	m.infoCacheMu.Lock()
+	m.infoLink = link
+	m.infoCacheMu.Unlock()
+	m.upstream = newTransport(link, m.cfg.ReadTimeout)
 
 	return nil
 }
@@ -1302,17 +1312,18 @@ func (m *Mux) connect() error {
 // by caller). The upstream transport must support InfoRequester; if it
 // does not, the cache is cleared and CachedInfo returns an error.
 //
-// XR_INFO_CACHE_SNAPSHOT / AM29: INFO cache is intentionally a startup
-// snapshot. The cache is repopulated on each reconnect via connect() and is
-// warmed before the adapter is exposed to downstream consumers.
+// XR_INFO_CACHE_SNAPSHOT / AM29: the INFO cache is a snapshot taken at the
+// start of a connection, warmed before the adapter is exposed to downstream
+// consumers. It is repopulated on each reconnect via connect(). Telemetry
+// stays as read until the next reset or reconnect.
+//
+// A RESETTED during this exchange drops what was read before it, including
+// the reply it arrived with; those fields are then read on request.
 //
 // Design rationale: the ENH transport's RequestInfo holds readMu
-// exclusively. During normal operation, readLoop also holds readMu to
-// receive bus bytes. Refreshing INFO on-demand would either require
-// pausing readLoop (breaking observer continuity) or a second TCP
-// connection (doubling adapter load). Neither is acceptable. The
-// startup-snapshot model accepts stale telemetry in exchange for
-// zero readMu contention during steady state.
+// exclusively, which readLoop needs during normal operation. A field cleared
+// by a later reset is therefore read through infoLink (info_read.go), not
+// through RequestInfo.
 //
 // INFO version (0x00) is always queried first. The startup cache stores the
 // initial identity/configuration snapshot plus the first telemetry sample
@@ -1329,25 +1340,38 @@ func (m *Mux) populateInfoCache(tr transport.RawTransport) error {
 	}
 
 	cache := make(map[transport.AdapterInfoID][]byte)
-
-	// Try version first — if it fails, adapter doesn't support INFO.
-	// Called via the setup transport (2s timeout); connect() replaces
-	// m.upstream with a fast-timeout transport for readLoop afterward.
-	data, err := infoReq.RequestInfo(transport.AdapterInfoVersion)
-	if err != nil {
-		m.logger.Printf("adaptermux: INFO not supported by adapter: %v", err)
-		m.clearInfoCache()
-		return nil
-	}
-	cache[transport.AdapterInfoVersion] = append([]byte(nil), data...)
-	version, err := transport.ParseAdapterVersion(data)
-	if err != nil {
-		m.logger.Printf("adaptermux: INFO version parse failed: %v", err)
+	cleared := make(map[transport.AdapterInfoID]bool)
+	defer func() {
 		m.infoCacheMu.Lock()
-		m.infoCache = cache
+		m.infoCleared = cleared
 		m.infoCacheMu.Unlock()
-		m.logger.Printf("adaptermux: INFO cache populated (%d entries)", len(cache))
-		return nil
+	}()
+
+	// resetSeen reports a RESETTED since its previous call. The transport's
+	// counter also covers one that followed a complete reply.
+	observed, _ := tr.(transport.BaudObservability)
+	var resetsBefore uint64
+	if observed != nil {
+		resetsBefore = observed.BaudObservabilitySnapshot().AdapterResetResponsesTotal
+	}
+	resetSeen := func(err error) bool {
+		seen := errors.Is(err, ebuserrors.ErrAdapterReset)
+		if observed != nil {
+			now := observed.BaudObservabilitySnapshot().AdapterResetResponsesTotal
+			seen = seen || now != resetsBefore
+			resetsBefore = now
+		}
+		return seen
+	}
+	// forget drops the values read so far and the field being read.
+	forget := func(ids ...transport.AdapterInfoID) {
+		for id := range cache {
+			cleared[id] = true
+			delete(cache, id)
+		}
+		for _, id := range ids {
+			cleared[id] = true
+		}
 	}
 
 	bootstrapIDs := []transport.AdapterInfoID{
@@ -1361,6 +1385,37 @@ func (m *Mux) populateInfoCache(tr transport.RawTransport) error {
 	if overridden, ok := infoBootstrapIDsOverride(); ok {
 		bootstrapIDs = overridden
 	}
+
+	// Try version first — if it fails, adapter doesn't support INFO.
+	// Called via the setup transport (2s timeout); connect() replaces
+	// m.upstream with a fast-timeout transport for readLoop afterward.
+	data, err := infoReq.RequestInfo(transport.AdapterInfoVersion)
+	versionReset := resetSeen(err)
+	if err != nil && !versionReset {
+		m.logger.Printf("adaptermux: INFO not supported by adapter: %v", err)
+		m.clearInfoCache()
+		return nil
+	}
+	var version transport.AdapterVersion
+	if err == nil {
+		cache[transport.AdapterInfoVersion] = append([]byte(nil), data...)
+		version, err = transport.ParseAdapterVersion(data)
+	}
+	if versionReset {
+		// The reset left the adapter's capabilities unknown.
+		forget(append(bootstrapIDs, transport.AdapterInfoVersion)...)
+		m.logger.Printf("adaptermux: adapter reset during INFO population; fields are read on request")
+		return nil
+	}
+	if err != nil {
+		m.logger.Printf("adaptermux: INFO version parse failed: %v", err)
+		m.infoCacheMu.Lock()
+		m.infoCache = cache
+		m.infoCacheMu.Unlock()
+		m.logger.Printf("adaptermux: INFO cache populated (%d entries)", len(cache))
+		return nil
+	}
+
 	interRequestDelay := infoCacheInterRequestDelay
 	if overridden, ok := infoBootstrapDelayOverride(); ok {
 		interRequestDelay = overridden
@@ -1374,7 +1429,9 @@ func (m *Mux) populateInfoCache(tr transport.RawTransport) error {
 	}
 	for idx, id := range supportedIDs {
 		data, err := infoReq.RequestInfo(id)
-		if err == nil {
+		if resetSeen(err) {
+			forget(id)
+		} else if err == nil {
 			cache[id] = append([]byte(nil), data...)
 		}
 		if idx < len(supportedIDs)-1 {
@@ -1448,10 +1505,14 @@ func infoBootstrapDelayOverride() (time.Duration, bool) {
 }
 
 // clearInfoCache removes all cached INFO entries so that CachedInfo
-// returns an error until the cache is repopulated.
+// returns an error until the cache is repopulated. It is the end of a
+// connection: nothing is read on request and an open exchange fails.
 func (m *Mux) clearInfoCache() {
 	m.infoCacheMu.Lock()
 	m.infoCache = nil
+	m.infoCleared = nil
+	m.infoLink = nil
+	m.releaseInfoReadLocked(errInfoUnavailable)
 	m.infoCacheMu.Unlock()
 }
 
@@ -1501,13 +1562,15 @@ func (m *Mux) bytesAreUnescaped() bool {
 
 // CachedInfo returns a copy of the cached INFO response for the given
 // ID. Returns an error if the cache is empty (adapter doesn't support
-// INFO) or the requested ID was not cached.
+// INFO, or it reset) or the requested ID was not cached. It never reads from
+// the adapter; the active transport's RequestInfo does that for a field an
+// adapter reset cleared.
 func (m *Mux) CachedInfo(id transport.AdapterInfoID) ([]byte, error) {
 	m.infoCacheMu.RLock()
 	defer m.infoCacheMu.RUnlock()
 
 	if len(m.infoCache) == 0 {
-		return nil, errors.New("adaptermux: INFO not available")
+		return nil, errInfoUnavailable
 	}
 	data, ok := m.infoCache[id]
 	if !ok {
@@ -1875,11 +1938,9 @@ func (m *Mux) onLogicalReceived(symbol byte, wasEscaped bool, deliverToSessions 
 func (m *Mux) handleReset() {
 	now := time.Now()
 
-	// NOTE: We do NOT clear the INFO cache on in-band RESETTED.
-	// Stable INFO entries (version, hardware ID) do not change on
-	// in-band reset — the adapter's identity is constant. The cache
-	// is only cleared on TCP disconnect (in reconnect()), which calls
-	// connect() to repopulate it after re-establishing the connection.
+	// Every RESETTED invalidates the INFO cache (protocols/enh.md). Clear it
+	// before any consumer learns of the boundary.
+	m.clearInfoAfterReset()
 
 	m.retireGatewayLeadWait(fmt.Errorf("adaptermux: %w", ebuserrors.ErrAdapterReset))
 	m.stateMu.Lock()
@@ -1981,11 +2042,9 @@ func (m *Mux) handleReset() {
 	// PROXY DIVERGENCE: The standalone proxy performed guarded re-INIT
 	// after in-band RESETTED with a stabilization delay. This mux
 	// intentionally skips re-INIT because ENS adapters enter an infinite
-	// reset loop (INIT -> RESETTED -> INIT -> ...). The INFO cache is
-	// preserved across in-band RESETTED because stable adapter identity
-	// (version, hardware ID) does not change on soft reset. Volatile
-	// telemetry (temperature, voltage) is a startup snapshot by design.
-	// This divergence is documented and tested.
+	// reset loop (INIT -> RESETTED -> INIT -> ...). The INFO fields cleared
+	// above are read again on request, without INIT. This divergence is
+	// documented and tested.
 }
 
 // drainActiveCh discards all buffered events from the active channel.

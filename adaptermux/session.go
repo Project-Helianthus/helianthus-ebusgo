@@ -758,31 +758,36 @@ func (s *session) handleInit(features byte) {
 }
 
 // handleInfo processes an INFO request from the client.
-// Reads from the mux-level INFO cache (populated at connect time)
-// instead of querying the upstream transport directly, avoiding
-// readMu contention with the readLoop.
+// Reads from the mux-level INFO cache; a field an adapter reset cleared is
+// read from the adapter first. It runs on the session's read loop, so the
+// session's INFO requests are serialized.
 func (s *session) handleInfo(id byte) {
 	// F-6 observability: log INFO dispatch (EBUSD-VERIFICATION-2026-05-10.md).
 	s.mux.logger.Printf("adaptermux: session %d INFO id=0x%02X", s.id, id)
 	s.sawHandshake.Store(true) // F-7 diagnostic: legitimate ENH client
-	data, err := s.mux.CachedInfo(transport.AdapterInfoID(id))
-	if err != nil {
-		s.mux.logger.Printf("adaptermux: session %d INFO id=0x%02X: %v", s.id, id, err)
-		s.deliverErrorHost()
+	err := s.mux.readInfo(transport.AdapterInfoID(id), s.done, func(data []byte) {
+		// AM39: guard against payload >255 which would silently truncate
+		// via byte(len(data)) wrap-around.
+		if len(data) > 255 {
+			s.mux.logger.Printf("adaptermux: session %d INFO id=0x%02X payload too large (%d bytes, max 255)", s.id, id, len(data))
+			s.deliverErrorHost()
+			return
+		}
+		// AM35: zero-length INFO payload is valid per ENH spec (N=0).
+		// Deliver just the length prefix (0x00) with no data bytes.
+		s.deliverInfo(byte(len(data)))
+		for _, b := range data {
+			s.deliverInfo(b)
+		}
+	})
+	if err == nil {
 		return
 	}
-	// AM39: guard against payload >255 which would silently truncate
-	// via byte(len(data)) wrap-around.
-	if len(data) > 255 {
-		s.mux.logger.Printf("adaptermux: session %d INFO id=0x%02X payload too large (%d bytes, max 255)", s.id, id, len(data))
+	s.mux.logger.Printf("adaptermux: session %d INFO id=0x%02X: %v", s.id, id, err)
+	// A RESETTED ends the INFO exchange and the session is sent that
+	// boundary; an error frame as well would belong to no request.
+	if !errors.Is(err, ebuserrors.ErrAdapterReset) {
 		s.deliverErrorHost()
-		return
-	}
-	// AM35: zero-length INFO payload is valid per ENH spec (N=0).
-	// Deliver just the length prefix (0x00) with no data bytes.
-	s.deliverInfo(byte(len(data)))
-	for _, b := range data {
-		s.deliverInfo(b)
 	}
 }
 
