@@ -174,6 +174,10 @@ type session struct {
 	// 2026-05-15).
 	grantGeneration atomic.Uint64
 
+	// discontinuities counts the discontinuity boundaries delivered to this
+	// session, one per adapter reset or connection interruption.
+	discontinuities atomic.Uint64
+
 	// Writer-owned state; backlogFlushes is atomic for diagnostics.
 	flushBacklog   bool
 	backlogFlushes atomic.Uint64
@@ -423,10 +427,11 @@ func (s *session) deliverReceived(symbol byte) {
 }
 
 // deliverReset enqueues an ENHResResetted for the session.
-// payload carries the features byte for INIT negotiation fidelity.
-func (s *session) deliverReset(payload byte) {
+// payload carries the features byte for INIT negotiation fidelity. It reports
+// whether the frame was queued.
+func (s *session) deliverReset(payload byte) bool {
 	if s.closed.Load() {
-		return
+		return false
 	}
 	// Reset boundaries are non-droppable — losing a reset merges
 	// pre/post-reset streams and corrupts client frame reconstruction.
@@ -434,7 +439,9 @@ func (s *session) deliverReset(payload byte) {
 	// s.done unblocks on session close/shutdown.
 	select {
 	case s.sendCh <- sessionFrame{kind: sessionFrameResetted, payload: payload, enqueuedAtNano: time.Since(monoAnchor).Nanoseconds()}:
+		return true
 	case <-s.done:
+		return false
 	}
 }
 

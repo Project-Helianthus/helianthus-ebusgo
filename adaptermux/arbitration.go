@@ -50,6 +50,11 @@ type arbitrator struct {
 	// currentInitiator is the eBUS source address of the current
 	// owner's START request.
 	currentInitiator byte
+
+	// retainedGranted and retainedNotGranted count how the retained bids
+	// ended (see startRequest.retained).
+	retainedGranted    atomic.Uint64
+	retainedNotGranted atomic.Uint64
 }
 
 // startRequest represents a pending START arbitration request.
@@ -66,6 +71,23 @@ type startRequest struct {
 	// checks this flag before publishing STARTED and retires a cancelled
 	// wire win at the next SYN.
 	cancelled atomic.Bool
+
+	// retained is set while the request is a bid that a selection kept
+	// queued when another bid won, and whose ending is not counted yet.
+	retained atomic.Bool
+}
+
+// endRetained counts the ending of a retained bid. Every path that resolves a
+// request calls it; only the first call for a retained bid counts.
+func (a *arbitrator) endRetained(req *startRequest, granted bool) {
+	if req == nil || !req.retained.CompareAndSwap(true, false) {
+		return
+	}
+	if granted {
+		a.retainedGranted.Add(1)
+		return
+	}
+	a.retainedNotGranted.Add(1)
 }
 
 // startResult is the outcome of a START arbitration request.
@@ -99,6 +121,7 @@ func (a *arbitrator) requestStart(sessionID uint64, initiator byte) <-chan start
 	if sessionID == gatewaySessionID {
 		if old := a.pendingGateway; old != nil {
 			old.cancelled.Store(true)
+			a.endRetained(old, false)
 			old.notify <- startResult{cancelled: true, initiator: old.initiator}
 		}
 		if old := a.deferredGatewayLoser; old != nil {
@@ -118,6 +141,7 @@ func (a *arbitrator) requestStart(sessionID uint64, initiator byte) <-chan start
 			old.notify = ch
 		} else {
 			old.cancelled.Store(true)
+			a.endRetained(old, false)
 			a.pendingExternal[i] = req
 		}
 		return ch
@@ -138,6 +162,7 @@ func (a *arbitrator) markInFlightCancelled(req *startRequest) bool {
 	if req == nil {
 		return false
 	}
+	a.endRetained(req, false)
 	return req.cancelled.Swap(true)
 }
 
@@ -162,6 +187,7 @@ func (a *arbitrator) cancelStart(sessionID uint64) bool {
 	if sessionID == gatewaySessionID {
 		if a.pendingGateway != nil {
 			a.pendingGateway.cancelled.Store(true)
+			a.endRetained(a.pendingGateway, false)
 			a.pendingGateway.notify <- startResult{granted: false, cancelled: true, initiator: a.pendingGateway.initiator}
 			a.pendingGateway = nil
 			return true
@@ -178,6 +204,7 @@ func (a *arbitrator) cancelStart(sessionID uint64) bool {
 	for i, req := range a.pendingExternal {
 		if req.sessionID == sessionID {
 			req.cancelled.Store(true)
+			a.endRetained(req, false)
 			req.notify <- startResult{granted: false, cancelled: true, initiator: req.initiator}
 			a.pendingExternal = append(a.pendingExternal[:i], a.pendingExternal[i+1:]...)
 			return true
@@ -244,6 +271,9 @@ func (a *arbitrator) selectBidsAtSYN(busIdle bool, bids map[*startRequest]chan s
 	for _, i := range decision.losers {
 		req := requests[i]
 		losers = append(losers, req)
+		// A loser is never granted: the deferred gateway loser only waits
+		// for the START outcome to learn that it lost.
+		a.endRetained(req, false)
 		if req.sessionID == gatewaySessionID {
 			a.deferredGatewayLoser = req
 		}
@@ -253,6 +283,7 @@ func (a *arbitrator) selectBidsAtSYN(busIdle bool, bids map[*startRequest]chan s
 	remaining := a.pendingExternal[:0]
 	for _, i := range decision.retained {
 		req := requests[i]
+		req.retained.Store(true)
 		if gateway != nil && i == 0 {
 			a.pendingGateway = req
 		} else {
@@ -436,6 +467,7 @@ func (a *arbitrator) failAllPending(err error) {
 	defer a.mu.Unlock()
 
 	if a.pendingGateway != nil {
+		a.endRetained(a.pendingGateway, false)
 		a.pendingGateway.notify <- startResult{granted: false, initiator: a.pendingGateway.initiator, err: err}
 		a.pendingGateway = nil
 	}
@@ -445,6 +477,7 @@ func (a *arbitrator) failAllPending(err error) {
 	}
 
 	for _, req := range a.pendingExternal {
+		a.endRetained(req, false)
 		req.notify <- startResult{granted: false, initiator: req.initiator, err: err}
 	}
 	a.pendingExternal = a.pendingExternal[:0]

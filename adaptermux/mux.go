@@ -577,8 +577,21 @@ type Mux struct {
 
 	// Passive path callback (set via SetPassiveCallback).
 	// The callback must NOT call back into Mux methods (re-entrancy hazard).
-	passiveMu       sync.Mutex
-	passiveCallback func(PassiveEvent)
+	passiveMu sync.Mutex
+	// passiveCallback reports whether the passive consumer got the event.
+	passiveCallback func(PassiveEvent) bool
+
+	// counters are the lifetime counters of this mux (diag.go).
+	counters muxCounters
+	// selectedBid is the request of the latest selection, kept to count the
+	// ending of a retained bid. Protected by stateMu.
+	selectedBid *startRequest
+	// upstreamLost and sharedSessionSeq connect a generation to its Carry:
+	// a connection loss handed to the lifecycle owner, and external session
+	// numbers that no two generations reuse. Both are set before Start and
+	// are nil without a Carry.
+	upstreamLost     func()
+	sharedSessionSeq *atomic.Uint64
 
 	// connectionLostCallback is a generation-lifecycle signal for the
 	// in-process DriverManager. It fires when readLoop enters reconnect after
@@ -991,6 +1004,18 @@ func (m *Mux) ActiveTransport() transport.RawTransport {
 // The callback must NOT call back into Mux methods (re-entrancy hazard).
 // Must be called before Start() or during initialization.
 func (m *Mux) SetPassiveCallback(fn func(PassiveEvent)) {
+	if fn == nil {
+		m.setPassiveDelivery(nil)
+		return
+	}
+	m.setPassiveDelivery(func(event PassiveEvent) bool {
+		fn(event)
+		return true
+	})
+}
+
+// setPassiveDelivery installs a passive callback that reports delivery.
+func (m *Mux) setPassiveDelivery(fn func(PassiveEvent) bool) {
 	m.passiveMu.Lock()
 	defer m.passiveMu.Unlock()
 	m.passiveCallback = fn
@@ -1558,10 +1583,15 @@ func (m *Mux) reconnect() (delegated bool, err error) {
 	// during the disconnect window rather than serving stale data.
 	m.clearInfoCache()
 
-	m.emitPassive(PassiveEvent{
+	// One boundary per interruption: the passive consumer is counted here,
+	// or at the reconnected event if it did not get this one.
+	passiveTold := m.emitPassive(PassiveEvent{
 		Kind:       PassiveEventDisconnected,
 		ObservedAt: time.Now(),
 	})
+	if passiveTold {
+		m.counters.passiveBoundaries.Add(1)
+	}
 
 	// Reset multiplexer state.
 	m.stateMu.Lock()
@@ -1652,6 +1682,7 @@ func (m *Mux) reconnect() (delegated bool, err error) {
 	m.drainActiveCh()
 	select {
 	case m.activeCh <- activeEvent{kind: activeEventError, err: ebuserrors.ErrAdapterReset}:
+		m.counters.gatewayBoundaries.Add(1)
 	default:
 		m.logger.Printf("adaptermux: active channel full, dropping disconnect notification")
 	}
@@ -1660,6 +1691,12 @@ func (m *Mux) reconnect() (delegated bool, err error) {
 	// teardown detached and closed the transport before draining provider
 	// use; callback-free muxes closed the connection first as well).
 	if delegated {
+		// This generation reads nothing more, so the stream of every
+		// connected external session ends here; the owner closes it.
+		m.countCutSessions()
+		if m.upstreamLost != nil {
+			m.upstreamLost()
+		}
 		owner()
 		m.logger.Printf("adaptermux: connection recovery delegated to lifecycle owner")
 		m.connectionUseMu.Unlock()
@@ -1687,11 +1724,14 @@ func (m *Mux) reconnect() (delegated bool, err error) {
 			continue
 		}
 
+		m.counters.upstreamReconnects.Add(1)
 		m.logger.Printf("adaptermux: reconnected to %s/%s", m.cfg.Network, m.cfg.Address)
-		m.emitPassive(PassiveEvent{
+		if m.emitPassive(PassiveEvent{
 			Kind:       PassiveEventConnected,
 			ObservedAt: time.Now(),
-		})
+		}) && !passiveTold {
+			m.counters.passiveBoundaries.Add(1)
+		}
 
 		// Broadcast RESETTED to external sessions.
 		m.broadcastResetToSessions()
@@ -1921,11 +1961,14 @@ func (m *Mux) handleReset() {
 	// prevent readLoop deadlock).
 	select {
 	case m.activeCh <- activeEvent{kind: activeEventError, err: ebuserrors.ErrAdapterReset}:
+		m.counters.gatewayBoundaries.Add(1)
 	default:
 		m.logger.Printf("adaptermux: active channel full, dropping adapter reset notification")
 	}
 
-	m.emitPassive(PassiveEvent{Kind: PassiveEventReset, ObservedAt: now})
+	if m.emitPassive(PassiveEvent{Kind: PassiveEventReset, ObservedAt: now}) {
+		m.counters.passiveBoundaries.Add(1)
+	}
 	m.broadcastResetToSessions()
 
 	// NOTE: We intentionally do NOT re-INIT after in-band RESETTED.
@@ -2178,6 +2221,7 @@ func (m *Mux) expireGatewayAdmission(notify <-chan startResult) {
 	} else {
 		return
 	}
+	m.arb.endRetained(req, false)
 	req.notify <- startResult{initiator: req.initiator, err: m.gatewayAdmissionError()}
 }
 
@@ -2251,6 +2295,7 @@ func (m *Mux) completeArbitrationGrant(pending *pendingStartState) {
 		m.recordGatewayGrant(initiator, drained)
 	}
 	m.arb.confirmOwnership(sessionID, initiator)
+	m.arb.endRetained(pending.req, true)
 	notify <- startResult{granted: true, initiator: initiator, startedQueued: startedQueued}
 }
 
@@ -3129,19 +3174,21 @@ func (m *Mux) latencyHistogramReportLoop() {
 	}
 }
 
-// emitPassive delivers a passive event to the callback.
+// emitPassive delivers a passive event to the callback and reports whether
+// the passive consumer got it.
 // Must be called WITHOUT stateMu held to avoid re-entrancy deadlock.
-func (m *Mux) emitPassive(event PassiveEvent) {
+func (m *Mux) emitPassive(event PassiveEvent) bool {
 	m.passiveMu.Lock()
 	fn := m.passiveCallback
 	m.passiveMu.Unlock()
-	if fn != nil {
-		fn(event)
-	}
+	return fn != nil && fn(event)
 }
 
 // nextSessionID generates a unique session ID for external sessions.
 func (m *Mux) nextSessionID() uint64 {
+	if m.sharedSessionSeq != nil {
+		return m.sharedSessionSeq.Add(1)
+	}
 	return m.sessionSeq.Add(1)
 }
 
@@ -3281,7 +3328,9 @@ func (m *Mux) broadcastResetToSessions() {
 		wg.Add(1)
 		go func(s *session) {
 			defer wg.Done()
-			s.deliverReset(features)
+			if s.deliverReset(features) {
+				s.discontinuities.Add(1)
+			}
 		}(sess)
 	}
 

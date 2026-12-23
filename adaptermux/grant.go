@@ -353,7 +353,38 @@ func (m *Mux) selectGrantLocked(g *grantAttempt) bool {
 	g.sessionID = req.sessionID
 	g.initiator = req.initiator
 	g.notify = req.notify
+	m.countContendedSelection(req, losers)
 	return true
+}
+
+// countContendedSelection counts a selection at which a gateway bid and an
+// external session's bid competed, by the side that won. Bids that were not
+// admitted to this selection did not compete.
+func (m *Mux) countContendedSelection(winner *startRequest, losers []*startRequest) {
+	gatewayWon := winner.sessionID == gatewaySessionID
+	for _, loser := range losers {
+		if (loser.sessionID == gatewaySessionID) == gatewayWon {
+			continue
+		}
+		if gatewayWon {
+			m.counters.contendedGatewayWon.Add(1)
+		} else {
+			m.counters.contendedExternalWon.Add(1)
+		}
+		return
+	}
+}
+
+// settleSelectedBidLocked counts the ending of a selected retained bid whose
+// START is no longer in flight and was not granted. The grant counts its own
+// ending in the same critical section that clears pendingStart. Caller holds
+// stateMu.
+func (m *Mux) settleSelectedBidLocked() {
+	if m.selectedBid == nil || (m.pendingStart != nil && m.pendingStart.req == m.selectedBid) {
+		return
+	}
+	m.arb.endRetained(m.selectedBid, false)
+	m.selectedBid = nil
 }
 
 // notifyGrantLosersLocked is the loser step. Caller holds stateMu.
@@ -405,6 +436,8 @@ func (m *Mux) settleLocalLosses(g *grantAttempt, startErr error) {
 // armStartDeadlineLocked is the deadline step: it records the selection and
 // arms its START deadline. Caller holds stateMu.
 func (m *Mux) armStartDeadlineLocked(g *grantAttempt) {
+	m.settleSelectedBidLocked()
+	m.selectedBid = g.req
 	m.retiredSelection = false
 	m.localLosers = g.losers
 	m.localLoserSource = g.initiator
@@ -611,6 +644,22 @@ func failedStartResult(d startWriteDecision, initiator byte, err error) startRes
 	return startResult{granted: false, initiator: initiator, err: err}
 }
 
+// countStartHandoff counts one START request written to the adapter.
+func (m *Mux) countStartHandoff(initiator byte) {
+	m.counters.startHandoffs[initiator].Add(1)
+}
+
+// blockingStartWritten reports whether the outcome of a blocking
+// StartArbitration call shows that its START reached the adapter: it was
+// granted, or the adapter answered it. A transport or timeout error does not
+// say whether the START was written, so it is not counted.
+func blockingStartWritten(err error) bool {
+	return err == nil ||
+		errors.Is(err, ebuserrors.ErrBusCollision) ||
+		errors.Is(err, ebuserrors.ErrAdapterHostError) ||
+		errors.Is(err, ebuserrors.ErrAdapterReset)
+}
+
 // noteBidHandedToGrant records that this grant step's RequestStart has
 // returned. The blocking StartArbitration path does not call it.
 func (m *Mux) noteBidHandedToGrant(g *grantAttempt) {
@@ -653,6 +702,9 @@ func (m *Mux) BidHandedToGrant(sessionID uint64) bool {
 func (m *Mux) requestGrantStart(g *grantAttempt, requester arbitrationRequester) {
 	m.logger.Printf("adaptermux: RequestStart(0x%02X) sent for session %d", g.initiator, g.sessionID)
 	err := requester.RequestStart(g.initiator)
+	if err == nil {
+		m.countStartHandoff(g.initiator)
+	}
 	m.noteBidHandedToGrant(g)
 	if err == nil {
 		m.settleLocalLosses(g, nil)
@@ -770,6 +822,9 @@ func (m *Mux) runBlockingStart(g *grantAttempt, starter blockingArbitrationStart
 		startErr = errNotConnected
 	} else {
 		startErr = starter.StartArbitration(g.initiator)
+		if blockingStartWritten(startErr) {
+			m.countStartHandoff(g.initiator)
+		}
 		m.endManagedConnectionUse(blockingGateHeld)
 	}
 	if startErr != nil {

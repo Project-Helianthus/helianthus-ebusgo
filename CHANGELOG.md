@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Count adapter interruptions and bus access in the adapter multiplexer.
+  `adaptermux.ActiveTxnSnapshot` adds discontinuity boundaries per consumer
+  session (`SessionDiscontinuities`), completed upstream reconnects, contended
+  selections by winner, retained bids by ending, START hand-offs by initiator
+  and the local responder counters. `adaptermux.Carry` keeps these totals
+  across transport generations, counts the reconnect of a replaced generation
+  and numbers external sessions uniquely across generations.
+
 - Let callers decorate an engine-dialed ENH connection before INIT with
   `engine.OpenTransportWithENHConnWrapper`, while the engine handles dialing,
   TCP setup, and connection cleanup.

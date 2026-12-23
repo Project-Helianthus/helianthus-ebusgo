@@ -3,6 +3,7 @@ package adaptermux
 import (
 	"maps"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Project-Helianthus/helianthus-ebusgo/adaptermux/v8classifier"
 )
@@ -19,6 +20,40 @@ type Carry struct {
 	diagRetired muxDiagTotals
 	diagFloor   muxDiagTotals
 	stepMemory  *AdapterStepMemory
+
+	// upstreamLosses counts the generations that handed a connection loss to
+	// their owner; healedLosses is how many of them a replacement has
+	// answered.
+	upstreamLosses uint64
+	healedLosses   uint64
+	// sessionSeq numbers the external sessions of every generation.
+	sessionSeq atomic.Uint64
+}
+
+func (c *Carry) noteUpstreamLost() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.upstreamLosses++
+}
+
+func (c *Carry) upstreamLossCount() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.upstreamLosses
+}
+
+// noteUpstreamConnected records that a generation opened after lossesBefore
+// losses is connected. It completes one reconnect if one of those losses has
+// none yet; a failed open never gets here.
+func (c *Carry) noteUpstreamConnected(lossesBefore uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if lossesBefore <= c.healedLosses {
+		return
+	}
+	c.healedLosses = lossesBefore
+	c.diagRetired.upstreamReconnects++
+	c.diagFloor = c.diagRetired.raiseTo(c.diagFloor)
 }
 
 // StepMemory returns the shared step memory, creating it on first use.
@@ -97,6 +132,14 @@ func (c *Carry) DiagSnapshotAt(current ActiveTxnSnapshot, readAt uint64) (Active
 	current.ForeignInitiatorReleases = total.foreignReleases
 	current.EscapePairLeadFailures = total.escapePairLeadFailures
 	current.EscapePairSuffixFailures = total.escapePairSuffixFailures
+	current.SessionDiscontinuities = withCounts(current.SessionDiscontinuities, total.discontinuities)
+	current.UpstreamReconnects = total.upstreamReconnects
+	current.ContendedSelectionsGatewayWon = total.contendedGatewayWon
+	current.ContendedSelectionsExternalWon = total.contendedExternalWon
+	current.RetainedBidsGranted = total.retainedGranted
+	current.RetainedBidsNotGranted = total.retainedNotGranted
+	current.StartHandoffs = maps.Clone(total.startHandoffs)
+	current.Responder = total.responder
 	return current, c.generation
 }
 
@@ -144,9 +187,25 @@ type muxDiagTotals struct {
 	foreignReleases          uint64
 	escapePairLeadFailures   uint64
 	escapePairSuffixFailures uint64
+	// discontinuities holds the fixed session labels only: an external
+	// session's entry goes away with its session.
+	discontinuities      map[string]uint64
+	upstreamReconnects   uint64
+	contendedGatewayWon  uint64
+	contendedExternalWon uint64
+	retainedGranted      uint64
+	retainedNotGranted   uint64
+	startHandoffs        map[byte]uint64
+	responder            ResponderDiag
 }
 
 func muxDiagTotalsOf(snapshot ActiveTxnSnapshot) muxDiagTotals {
+	var fixed map[string]uint64
+	for _, label := range [...]string{SessionLabelGateway, SessionLabelPassive} {
+		if count, ok := snapshot.SessionDiscontinuities[label]; ok {
+			fixed = withCounts(fixed, map[string]uint64{label: count})
+		}
+	}
 	return muxDiagTotals{
 		endings:                  snapshot.InactiveReasonCounts,
 		staleBytes:               snapshot.StaleActiveBytesDiscarded,
@@ -154,7 +213,51 @@ func muxDiagTotalsOf(snapshot ActiveTxnSnapshot) muxDiagTotals {
 		foreignReleases:          snapshot.ForeignInitiatorReleases,
 		escapePairLeadFailures:   snapshot.EscapePairLeadFailures,
 		escapePairSuffixFailures: snapshot.EscapePairSuffixFailures,
+		discontinuities:          fixed,
+		upstreamReconnects:       snapshot.UpstreamReconnects,
+		contendedGatewayWon:      snapshot.ContendedSelectionsGatewayWon,
+		contendedExternalWon:     snapshot.ContendedSelectionsExternalWon,
+		retainedGranted:          snapshot.RetainedBidsGranted,
+		retainedNotGranted:       snapshot.RetainedBidsNotGranted,
+		startHandoffs:            snapshot.StartHandoffs,
+		responder:                snapshot.Responder,
 	}
+}
+
+// withCounts sets the entries of from in a copy of into. Two empty maps give
+// nil.
+func withCounts[K comparable](into, from map[K]uint64) map[K]uint64 {
+	if len(into)+len(from) == 0 {
+		return nil
+	}
+	out := make(map[K]uint64, len(into)+len(from))
+	maps.Copy(out, into)
+	maps.Copy(out, from)
+	return out
+}
+
+// addCounts sums two keyed totals. Two empty maps give nil.
+func addCounts[K comparable](a, b map[K]uint64) map[K]uint64 {
+	out := withCounts(a, nil)
+	for key, count := range b {
+		if out == nil {
+			out = make(map[K]uint64, len(b))
+		}
+		out[key] += count
+	}
+	return out
+}
+
+// maxCounts lifts every keyed total to at least the floor's.
+func maxCounts[K comparable](totals, floor map[K]uint64) map[K]uint64 {
+	out := withCounts(totals, nil)
+	for key, count := range floor {
+		if out == nil {
+			out = make(map[K]uint64, len(floor))
+		}
+		out[key] = max(out[key], count)
+	}
+	return out
 }
 
 func (totals muxDiagTotals) plus(other muxDiagTotals) muxDiagTotals {
@@ -165,6 +268,22 @@ func (totals muxDiagTotals) plus(other muxDiagTotals) muxDiagTotals {
 		foreignReleases:          totals.foreignReleases + other.foreignReleases,
 		escapePairLeadFailures:   totals.escapePairLeadFailures + other.escapePairLeadFailures,
 		escapePairSuffixFailures: totals.escapePairSuffixFailures + other.escapePairSuffixFailures,
+		discontinuities:          addCounts(totals.discontinuities, other.discontinuities),
+		upstreamReconnects:       totals.upstreamReconnects + other.upstreamReconnects,
+		contendedGatewayWon:      totals.contendedGatewayWon + other.contendedGatewayWon,
+		contendedExternalWon:     totals.contendedExternalWon + other.contendedExternalWon,
+		retainedGranted:          totals.retainedGranted + other.retainedGranted,
+		retainedNotGranted:       totals.retainedNotGranted + other.retainedNotGranted,
+		startHandoffs:            addCounts(totals.startHandoffs, other.startHandoffs),
+		responder: ResponderDiag{
+			Late:         totals.responder.Late + other.responder.Late,
+			StageDiscard: totals.responder.StageDiscard + other.responder.StageDiscard,
+			Stale:        totals.responder.Stale + other.responder.Stale,
+			WindowSend:   totals.responder.WindowSend + other.responder.WindowSend,
+			Nack:         totals.responder.Nack + other.responder.Nack,
+			Retransmit:   totals.responder.Retransmit + other.responder.Retransmit,
+			Competing:    totals.responder.Competing + other.responder.Competing,
+		},
 	}
 	for reason, count := range totals.endings {
 		sum.endings[reason] += count
@@ -183,6 +302,22 @@ func (totals muxDiagTotals) raiseTo(floor muxDiagTotals) muxDiagTotals {
 		foreignReleases:          max(totals.foreignReleases, floor.foreignReleases),
 		escapePairLeadFailures:   max(totals.escapePairLeadFailures, floor.escapePairLeadFailures),
 		escapePairSuffixFailures: max(totals.escapePairSuffixFailures, floor.escapePairSuffixFailures),
+		discontinuities:          maxCounts(totals.discontinuities, floor.discontinuities),
+		upstreamReconnects:       max(totals.upstreamReconnects, floor.upstreamReconnects),
+		contendedGatewayWon:      max(totals.contendedGatewayWon, floor.contendedGatewayWon),
+		contendedExternalWon:     max(totals.contendedExternalWon, floor.contendedExternalWon),
+		retainedGranted:          max(totals.retainedGranted, floor.retainedGranted),
+		retainedNotGranted:       max(totals.retainedNotGranted, floor.retainedNotGranted),
+		startHandoffs:            maxCounts(totals.startHandoffs, floor.startHandoffs),
+		responder: ResponderDiag{
+			Late:         max(totals.responder.Late, floor.responder.Late),
+			StageDiscard: max(totals.responder.StageDiscard, floor.responder.StageDiscard),
+			Stale:        max(totals.responder.Stale, floor.responder.Stale),
+			WindowSend:   max(totals.responder.WindowSend, floor.responder.WindowSend),
+			Nack:         max(totals.responder.Nack, floor.responder.Nack),
+			Retransmit:   max(totals.responder.Retransmit, floor.responder.Retransmit),
+			Competing:    max(totals.responder.Competing, floor.responder.Competing),
+		},
 	}
 	for reason, count := range floor.endings {
 		if count > out.endings[reason] {
