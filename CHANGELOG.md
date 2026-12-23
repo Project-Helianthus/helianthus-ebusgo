@@ -8,6 +8,12 @@
   at the RESETTED boundary (`ErrAdapterReset` on the active transport).
   `Mux.CachedInfo` returns an error for a cleared field until it was read again.
 
+- Plan and run the `adaptermux-v2` adapter conformance matrix (173 cells) from
+  this repository with `cmd/matrix-runner`. `scripts/transport_gate.sh` now
+  reads that matrix report (`index.json`) from `TRANSPORT_MATRIX_REPORT`, names
+  missing, unknown and duplicate cells, and remains a recorded level that never
+  blocks.
+
 - Count adapter interruptions and bus access in the adapter multiplexer.
   `adaptermux.ActiveTxnSnapshot` adds discontinuity boundaries per consumer
   session (`SessionDiscontinuities`), completed upstream reconnects, contended
