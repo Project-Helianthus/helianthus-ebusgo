@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The adapter multiplexer clears its INFO cache on every adapter RESETTED, also
+  when the connection stays open. A cleared field is read from the adapter on
+  the next request, without a second INIT. A request that a reset overtakes ends
+  at the RESETTED boundary (`ErrAdapterReset` on the active transport).
+  `Mux.CachedInfo` returns an error for a cleared field until it was read again.
+
 - Count adapter interruptions and bus access in the adapter multiplexer.
   `adaptermux.ActiveTxnSnapshot` adds discontinuity boundaries per consumer
   session (`SessionDiscontinuities`), completed upstream reconnects, contended

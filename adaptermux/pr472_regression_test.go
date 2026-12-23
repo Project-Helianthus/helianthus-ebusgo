@@ -888,13 +888,11 @@ func (f *failWriteTransport) Close() error {
 	return nil
 }
 
-// --- Regression fix 5: handleReset preserves INFO cache ---
+// --- Regression fix 5: handleReset and the INFO cache ---
 
-// TestHandleReset_PreservesInfoCache verifies that in-band RESETTED does
-// NOT clear the INFO cache. Stable INFO entries (version, hardware ID)
-// do not change on soft reset. The cache is only cleared on TCP
-// disconnect (in reconnect), not on in-band RESETTED.
-func TestHandleReset_PreservesInfoCache(t *testing.T) {
+// TestHandleReset_ClearsInfoCache verifies that in-band RESETTED clears every
+// INFO entry, identity fields included (protocols/enh.md).
+func TestHandleReset_ClearsInfoCache(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -925,7 +923,6 @@ func TestHandleReset_PreservesInfoCache(t *testing.T) {
 	// Trigger handleReset (simulating in-band RESETTED).
 	mux.handleReset()
 
-	// Verify CachedInfo still returns data for all IDs.
 	ids := []transport.AdapterInfoID{
 		transport.AdapterInfoVersion,
 		transport.AdapterInfoHardwareID,
@@ -934,24 +931,9 @@ func TestHandleReset_PreservesInfoCache(t *testing.T) {
 		transport.AdapterInfoWiFiRSSI,
 	}
 	for _, id := range ids {
-		data, err := mux.CachedInfo(id)
-		if err != nil {
-			t.Fatalf("CachedInfo(0x%02X) after handleReset: %v — cache should be preserved", byte(id), err)
+		if data, err := mux.CachedInfo(id); err == nil {
+			t.Fatalf("CachedInfo(0x%02X) after handleReset = %v, want an error", byte(id), data)
 		}
-		if len(data) == 0 {
-			t.Fatalf("CachedInfo(0x%02X) returned empty data after handleReset", byte(id))
-		}
-	}
-
-	// Verify specific values are intact.
-	ver, _ := mux.CachedInfo(transport.AdapterInfoVersion)
-	if len(ver) != 2 || ver[0] != 0x23 || ver[1] != 0x01 {
-		t.Fatalf("version cache corrupted after handleReset: %v, want [0x23 0x01]", ver)
-	}
-
-	hwid, _ := mux.CachedInfo(transport.AdapterInfoHardwareID)
-	if len(hwid) != 3 || hwid[0] != 0x10 {
-		t.Fatalf("hardware ID cache corrupted after handleReset: %v", hwid)
 	}
 
 	cancel()

@@ -1,12 +1,19 @@
 package adaptermux
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log"
+	"maps"
+	"net"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
+	ebuserrors "github.com/Project-Helianthus/helianthus-ebusgo/errors"
 	"github.com/Project-Helianthus/helianthus-ebusgo/transport"
 )
 
@@ -483,5 +490,524 @@ func TestActiveTransport_ArbitrationSendsSource_NoInterface(t *testing.T) {
 
 	if at.ArbitrationSendsSource() {
 		t.Fatal("ArbitrationSendsSource = true with transport lacking interface, want false")
+	}
+}
+
+// infoFields are the fields one connection start caches for a version that
+// advertises them.
+var infoFields = []transport.AdapterInfoID{
+	transport.AdapterInfoVersion,
+	transport.AdapterInfoHardwareID,
+	transport.AdapterInfoHardwareConf,
+	transport.AdapterInfoTemperature,
+	transport.AdapterInfoSupplyVolt,
+	transport.AdapterInfoBusVoltage,
+	transport.AdapterInfoResetInfo,
+}
+
+// infoValue is the synthetic value of a field in one firmware generation.
+func infoValue(id transport.AdapterInfoID, generation byte) []byte {
+	if id == transport.AdapterInfoVersion {
+		return []byte{0x23 + generation, 0x01, 0x84, 0x19, 0x3b, 0x11, 0x84, 0x7f}
+	}
+	return []byte{byte(id), generation, 0xA0 + generation}
+}
+
+func infoFrames(value []byte) []byte {
+	length := transport.EncodeENH(transport.ENHResInfo, byte(len(value)))
+	out := append([]byte(nil), length[:]...)
+	for _, b := range value {
+		frame := transport.EncodeENH(transport.ENHResInfo, b)
+		out = append(out, frame[:]...)
+	}
+	return out
+}
+
+func resettedFrame() []byte {
+	frame := transport.EncodeENH(transport.ENHResResetted, 1)
+	return frame[:]
+}
+
+// infoAdapter is a scripted ENH adapter. It answers INIT with RESETTED and
+// INFO with the values of its current generation.
+type infoAdapter struct {
+	addr string
+
+	mu         sync.Mutex
+	conn       net.Conn
+	generation byte
+	inits      int
+	requests   map[transport.AdapterInfoID]int
+	// hold keeps INFO requests unanswered and reports them on held.
+	hold bool
+	held chan transport.AdapterInfoID
+}
+
+func newInfoAdapter(t *testing.T) *infoAdapter {
+	t.Helper()
+	listener := listenForGenerationTest(t)
+	a := &infoAdapter{
+		addr:     listener.Addr().String(),
+		requests: map[transport.AdapterInfoID]int{},
+		held:     make(chan transport.AdapterInfoID, 16),
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			a.mu.Lock()
+			a.conn = conn
+			a.mu.Unlock()
+			go a.serve(conn)
+		}
+	}()
+	return a
+}
+
+func (a *infoAdapter) serve(conn net.Conn) {
+	var parser transport.ENHParser
+	for {
+		var raw [2]byte
+		if _, err := io.ReadFull(conn, raw[:]); err != nil {
+			return
+		}
+		messages, err := parser.Parse(raw[:])
+		if err != nil {
+			return
+		}
+		for _, message := range messages {
+			// Request opcodes share their values with the reply opcodes.
+			a.mu.Lock()
+			switch message.Command {
+			case transport.ENHReqInit:
+				a.inits++
+				_, _ = conn.Write(resettedFrame())
+			case transport.ENHReqInfo:
+				id := transport.AdapterInfoID(message.Data)
+				a.requests[id]++
+				if a.hold {
+					a.held <- id
+				} else {
+					_, _ = conn.Write(infoFrames(infoValue(id, a.generation)))
+				}
+			}
+			a.mu.Unlock()
+		}
+	}
+}
+
+func (a *infoAdapter) send(t *testing.T, frames ...[]byte) {
+	t.Helper()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, err := a.conn.Write(bytes.Join(frames, nil)); err != nil {
+		t.Fatalf("adapter write: %v", err)
+	}
+}
+
+func (a *infoAdapter) set(generation byte, hold bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.generation, a.hold = generation, hold
+}
+
+func (a *infoAdapter) counts() (int, map[transport.AdapterInfoID]int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inits, maps.Clone(a.requests)
+}
+
+func (a *infoAdapter) waitHeld(t *testing.T, want transport.AdapterInfoID) {
+	t.Helper()
+	select {
+	case got := <-a.held:
+		if got != want {
+			t.Fatalf("adapter got INFO 0x%02X, want 0x%02X", byte(got), byte(want))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("adapter got no INFO 0x%02X", byte(want))
+	}
+}
+
+// infoClient is an external session that reads the mux's replies in order.
+type infoClient struct {
+	*respSess
+	seen int
+}
+
+func (c *infoClient) next(t *testing.T) transport.ENHMessage {
+	t.Helper()
+	var messages []transport.ENHMessage
+	waitCounters(t, "a session frame", func() bool {
+		var parser transport.ENHParser
+		messages, _ = parser.Parse(c.bytes())
+		return len(messages) > c.seen
+	})
+	c.seen++
+	return messages[c.seen-1]
+}
+
+func (c *infoClient) request(t *testing.T, id transport.AdapterInfoID) {
+	t.Helper()
+	frame := transport.EncodeENH(transport.ENHReqInfo, byte(id))
+	c.write(t, frame[:])
+}
+
+func (c *infoClient) expect(t *testing.T, command transport.ENHCommand) byte {
+	t.Helper()
+	message := c.next(t)
+	if message.Command != command {
+		t.Fatalf("session got command %d data 0x%02X, want command %d", message.Command, message.Data, command)
+	}
+	return message.Data
+}
+
+func (c *infoClient) expectInfo(t *testing.T, want []byte) {
+	t.Helper()
+	got := make([]byte, c.expect(t, transport.ENHResInfo))
+	for i := range got {
+		got[i] = c.expect(t, transport.ENHResInfo)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("session got INFO %x, want %x", got, want)
+	}
+}
+
+func startInfoMux(t *testing.T, adapter *infoAdapter, clients int) (*Mux, []*infoClient) {
+	t.Helper()
+	t.Setenv(infoDelayMSEnv, "0")
+	m := New(Config{
+		Protocol: "enh", Network: "tcp", Address: adapter.addr,
+		ReconnectInitialDelay: 200 * time.Millisecond,
+		ReconnectMaxDelay:     200 * time.Millisecond,
+		Logger:                log.New(io.Discard, "", 0),
+	})
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeOrLog(t, m, "mux") })
+	sessions := make([]*infoClient, clients)
+	for i := range sessions {
+		sessions[i] = &infoClient{respSess: addRespSession(t, m)}
+	}
+	return m, sessions
+}
+
+func requestActiveInfo(m *Mux, id transport.AdapterInfoID) ([]byte, error) {
+	return m.ActiveTransport().(transport.InfoRequester).RequestInfo(id)
+}
+
+type infoResult struct {
+	data []byte
+	err  error
+}
+
+func requestActiveInfoAsync(m *Mux, id transport.AdapterInfoID) <-chan infoResult {
+	result := make(chan infoResult, 1)
+	go func() {
+		data, err := requestActiveInfo(m, id)
+		result <- infoResult{data, err}
+	}()
+	return result
+}
+
+func awaitInfo(t *testing.T, result <-chan infoResult) infoResult {
+	t.Helper()
+	select {
+	case got := <-result:
+		return got
+	case <-time.After(10 * time.Second):
+		t.Fatal("RequestInfo did not return")
+		return infoResult{}
+	}
+}
+
+// resetInfoMux sends RESETTED inside the open connection and waits until every
+// session has the boundary.
+func resetInfoMux(t *testing.T, adapter *infoAdapter, sessions []*infoClient) {
+	t.Helper()
+	adapter.send(t, resettedFrame())
+	for _, c := range sessions {
+		c.expect(t, transport.ENHResResetted)
+	}
+}
+
+func TestXR_INFO_RESETTED_CachePolicy_Explicit(t *testing.T) {
+	adapter := newInfoAdapter(t)
+	m, sessions := startInfoMux(t, adapter, 2)
+
+	for _, c := range sessions {
+		for _, id := range infoFields {
+			c.request(t, id)
+			c.expectInfo(t, infoValue(id, 0))
+		}
+	}
+	initsBefore, before := adapter.counts()
+
+	adapter.set(1, false)
+	resetInfoMux(t, adapter, sessions)
+	for _, id := range infoFields {
+		if data, err := m.CachedInfo(id); err == nil {
+			t.Fatalf("CachedInfo(0x%02X) after RESETTED = %x", byte(id), data)
+		}
+	}
+	if _, after := adapter.counts(); !maps.Equal(after, before) {
+		t.Fatalf("INFO requests without a reader: %v, want %v", after, before)
+	}
+
+	// The last field stays unread and must not be requested.
+	read, unread := infoFields[:len(infoFields)-1], infoFields[len(infoFields)-1]
+	for _, c := range sessions {
+		for _, id := range read {
+			c.request(t, id)
+			c.expectInfo(t, infoValue(id, 1))
+		}
+	}
+	for _, id := range read {
+		data, err := requestActiveInfo(m, id)
+		if err != nil || !bytes.Equal(data, infoValue(id, 1)) {
+			t.Fatalf("RequestInfo(0x%02X) = %x, %v", byte(id), data, err)
+		}
+	}
+
+	inits, after := adapter.counts()
+	for _, id := range read {
+		if got := after[id] - before[id]; got != 1 {
+			t.Errorf("INFO 0x%02X requests after RESETTED = %d, want 1", byte(id), got)
+		}
+	}
+	if got := after[unread] - before[unread]; got != 0 {
+		t.Errorf("unread INFO 0x%02X requested %d times", byte(unread), got)
+	}
+	if inits != initsBefore || inits != 1 {
+		t.Errorf("INIT count = %d (before reset %d), want 1", inits, initsBefore)
+	}
+
+	// A second reset in the same connection clears the re-read values too.
+	adapter.set(2, false)
+	resetInfoMux(t, adapter, sessions)
+	for _, c := range sessions {
+		c.request(t, unread)
+		c.expectInfo(t, infoValue(unread, 2))
+		c.request(t, read[0])
+		c.expectInfo(t, infoValue(read[0], 2))
+	}
+}
+
+func TestInfoRequestInFlightAtReset(t *testing.T) {
+	version := transport.AdapterInfoVersion
+	old := infoFrames(infoValue(version, 0))
+	for _, tc := range []struct {
+		name string
+		// reply is what the adapter sends while the request is open.
+		reply [][]byte
+		// late arrives after the callers have their outcome.
+		late []byte
+	}{
+		{name: "no reply", reply: [][]byte{resettedFrame()}},
+		{name: "late reply", reply: [][]byte{resettedFrame()}, late: infoFrames(infoValue(version, 1))},
+		{name: "partial reply", reply: [][]byte{old[:6], resettedFrame()}},
+		{name: "complete reply in the same chunk", reply: [][]byte{old, resettedFrame()}},
+	} {
+		for _, gateway := range []bool{false, true} {
+			name := tc.name + "/session"
+			if gateway {
+				name = tc.name + "/gateway"
+			}
+			t.Run(name, func(t *testing.T) {
+				adapter := newInfoAdapter(t)
+				m, sessions := startInfoMux(t, adapter, 1)
+				client := sessions[0]
+				resetInfoMux(t, adapter, sessions)
+
+				// The adapter holding the request shows it is in flight.
+				adapter.set(0, true)
+				var result <-chan infoResult
+				if gateway {
+					result = requestActiveInfoAsync(m, version)
+				} else {
+					client.request(t, version)
+				}
+				adapter.waitHeld(t, version)
+
+				adapter.set(1, false)
+				adapter.send(t, tc.reply...)
+				if gateway {
+					if got := awaitInfo(t, result); !errors.Is(got.err, ebuserrors.ErrAdapterReset) {
+						t.Fatalf("RequestInfo = %x, %v, want ErrAdapterReset", got.data, got.err)
+					}
+				}
+				client.expect(t, transport.ENHResResetted)
+				if tc.late != nil {
+					adapter.send(t, tc.late)
+				}
+
+				// The next frames answer the next request: nothing of the
+				// overtaken one reached the session, and a late reply is not
+				// taken for another field.
+				id := transport.AdapterInfoHardwareID
+				client.request(t, id)
+				client.expectInfo(t, infoValue(id, 1))
+				client.request(t, version)
+				client.expectInfo(t, infoValue(version, 1))
+			})
+		}
+	}
+}
+
+func TestInfoRequestUnanswered(t *testing.T) {
+	adapter := newInfoAdapter(t)
+	m, sessions := startInfoMux(t, adapter, 1)
+	client, id := sessions[0], transport.AdapterInfoSupplyVolt
+	resetInfoMux(t, adapter, sessions)
+
+	adapter.set(0, true)
+	result := requestActiveInfoAsync(m, id)
+	adapter.waitHeld(t, id)
+	if got := awaitInfo(t, result); !errors.Is(got.err, ebuserrors.ErrTimeout) {
+		t.Fatalf("RequestInfo = %x, %v, want ErrTimeout", got.data, got.err)
+	}
+	adapter.set(1, false)
+	// The unanswered exchange is still open: another field must wait for the
+	// late reply to pass, and must not receive it.
+	other := transport.AdapterInfoBusVoltage
+	client.request(t, other)
+	adapter.send(t, infoFrames(infoValue(id, 1)))
+	client.expectInfo(t, infoValue(other, 1))
+	// No reset came between, so the late reply is the value of its own field.
+	if data, err := m.CachedInfo(id); err != nil || !bytes.Equal(data, infoValue(id, 1)) {
+		t.Fatalf("CachedInfo(0x%02X) after the late reply = %x, %v", byte(id), data, err)
+	}
+}
+
+func TestInfoRequestErrorReplyIsRetried(t *testing.T) {
+	adapter := newInfoAdapter(t)
+	_, sessions := startInfoMux(t, adapter, 1)
+	client, id := sessions[0], transport.AdapterInfoTemperature
+	resetInfoMux(t, adapter, sessions)
+
+	length := transport.EncodeENH(transport.ENHResInfo, 3)
+	started := transport.EncodeENH(transport.ENHResStarted, 0x31)
+	hostError := transport.EncodeENH(transport.ENHResErrorHost, 0)
+	for _, reply := range [][]byte{hostError[:], append(length[:], started[:]...)} {
+		adapter.set(0, true)
+		client.request(t, id)
+		adapter.waitHeld(t, id)
+		adapter.send(t, reply)
+		for client.next(t).Command != transport.ENHResErrorHost {
+			// The STARTED of the second reply also reaches the session.
+		}
+		adapter.set(1, false)
+		client.request(t, id)
+		client.expectInfo(t, infoValue(id, 1))
+		resetInfoMux(t, adapter, sessions)
+	}
+}
+
+func TestInfoRequestInFlightAtConnectionLoss(t *testing.T) {
+	adapter := newInfoAdapter(t)
+	m, sessions := startInfoMux(t, adapter, 1)
+	client, id := sessions[0], transport.AdapterInfoHardwareID
+	resetInfoMux(t, adapter, sessions)
+
+	adapter.set(0, true)
+	client.request(t, id)
+	adapter.waitHeld(t, id)
+	adapter.set(1, false)
+	adapter.mu.Lock()
+	conn := adapter.conn
+	adapter.mu.Unlock()
+	_ = conn.Close()
+	client.expect(t, transport.ENHResErrorHost)
+
+	// Nothing is read on request while there is no connection.
+	client.request(t, id)
+	client.expect(t, transport.ENHResErrorHost)
+	client.expect(t, transport.ENHResResetted)
+	_, before := adapter.counts()
+	for _, field := range infoFields {
+		data, err := requestActiveInfo(m, field)
+		if err != nil || !bytes.Equal(data, infoValue(field, 1)) {
+			t.Fatalf("RequestInfo(0x%02X) on the new connection = %x, %v", byte(field), data, err)
+		}
+	}
+	if _, after := adapter.counts(); !maps.Equal(after, before) {
+		t.Fatalf("a new connection's fields were requested again: %v, want %v", after, before)
+	}
+}
+
+// countedInfoTransport reports a RESETTED that followed a complete reply, as
+// the ENH transport does through its counter.
+type countedInfoTransport struct {
+	mockInfoTransport
+	resets uint64
+}
+
+func (m *countedInfoTransport) BaudObservabilitySnapshot() transport.BaudObservabilitySnapshot {
+	return transport.BaudObservabilitySnapshot{AdapterResetResponsesTotal: m.resets}
+}
+
+func TestPopulateInfoCache_ResettedDropsEarlierValues(t *testing.T) {
+	t.Setenv(infoDelayMSEnv, "0")
+	responses := func() map[transport.AdapterInfoID][]byte {
+		out := map[transport.AdapterInfoID][]byte{}
+		for _, id := range infoFields {
+			out[id] = infoValue(id, 0)
+		}
+		return out
+	}
+	// The order in which one connection start reads the fields.
+	order := []transport.AdapterInfoID{
+		transport.AdapterInfoVersion,
+		transport.AdapterInfoHardwareConf,
+		transport.AdapterInfoHardwareID,
+		transport.AdapterInfoResetInfo,
+		transport.AdapterInfoTemperature,
+		transport.AdapterInfoSupplyVolt,
+		transport.AdapterInfoBusVoltage,
+	}
+	for at, reset := range order {
+		for _, afterReply := range []bool{false, true} {
+			var tr transport.RawTransport
+			if afterReply {
+				counted := &countedInfoTransport{mockInfoTransport: mockInfoTransport{responses: responses()}}
+				counted.onRequest = func(id transport.AdapterInfoID) {
+					if id == reset {
+						counted.resets++
+					}
+				}
+				tr = counted
+			} else {
+				tr = &mockInfoTransport{
+					responses: responses(),
+					errors:    map[transport.AdapterInfoID]error{reset: ebuserrors.ErrAdapterReset},
+				}
+			}
+			m := &Mux{logger: testLogger(t)}
+			if err := m.populateInfoCache(tr); err != nil {
+				t.Fatalf("populateInfoCache() error = %v", err)
+			}
+			for _, id := range order[:at+1] {
+				if _, err := m.CachedInfo(id); err == nil || !m.infoCleared[id] {
+					t.Fatalf("reset at 0x%02X: field 0x%02X read before it is still served or not readable again", byte(reset), byte(id))
+				}
+			}
+			later := order[at+1:]
+			// A reset on the version leaves the capabilities unknown.
+			if reset == transport.AdapterInfoVersion {
+				if slices.ContainsFunc(later, func(id transport.AdapterInfoID) bool { return !m.infoCleared[id] }) {
+					t.Fatalf("reset at version: cleared = %v", m.infoCleared)
+				}
+				continue
+			}
+			for _, id := range later {
+				if data, err := m.CachedInfo(id); err != nil || !bytes.Equal(data, infoValue(id, 0)) {
+					t.Fatalf("reset at 0x%02X: later field 0x%02X = %x, %v", byte(reset), byte(id), data, err)
+				}
+			}
+		}
 	}
 }
