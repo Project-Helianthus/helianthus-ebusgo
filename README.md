@@ -10,6 +10,7 @@
 - Wire/protocol primitives (`protocol/`) including framing, CRC handling, and bus transaction behavior.
 - Reusable type codecs (`types/`), error taxonomy/normalization primitives (`errors/`), and deterministic invoke helpers (`determinism/`).
 - Deterministic target emulation helpers and smoke tests (`emulation/`, `scripts/`).
+- The `adaptermux-v2` adapter conformance matrix and its runner ([`cmd/matrix-runner`](cmd/matrix-runner/README.md), `internal/matrix/`), which plans without hardware and runs against a gateway over the network.
 
 ### What does not belong in this repo
 
@@ -184,6 +185,8 @@ such measurements. The gateway owns Prometheus names, rendering and wiring.
 | `protocol/` | `go test ./protocol -count=1` |
 | `types/` | `go test ./types -count=1` |
 | `emulation/` | `go test ./emulation -count=1` |
+| `cmd/matrix-runner/`, `internal/matrix/` | `go test -p 2 ./cmd/matrix-runner ./internal/matrix -count=1` |
+| `scripts/transport_gate.sh` | `bash scripts/transport_gate_test.sh` and `go test ./internal/matrix -count=1` |
 | smoke scripts | `./scripts/smoke-identify-only.sh` and `./scripts/smoke-vr90-minimal.sh` |
 | cross-package | `go test ./... -count=1` |
 
