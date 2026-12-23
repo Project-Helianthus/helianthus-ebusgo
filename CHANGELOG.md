@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Run the check behind each `adaptermux-v2` matrix cell from this repository:
+  `scripts/adaptermux_v2_smoke.py` judges a cell against a running gateway, and
+  `scripts/adaptermux_v2_addon_*.sh` verify the add-on target. The heating
+  system of the semantic record is read from the eBUS driver member
+  `query.system` and compared under the GraphQL names `water_pressure` and
+  `flow_temperature`. A measure whose series the gateway does not publish is
+  recorded as not measured, never as zero.
+
 - Plan and run the `adaptermux-v2` adapter conformance matrix (173 cells) from
   this repository with `cmd/matrix-runner`. `scripts/transport_gate.sh` now
   reads that matrix report (`index.json`) from `TRANSPORT_MATRIX_REPORT`, names

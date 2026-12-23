@@ -85,6 +85,20 @@ jobs:
           cache: ${{ runner.environment == 'github-hosted' }}
       - run: go test -race -count=1 ./...
 
+  python:
+    # fork pull requests never run on the persistent runners
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || 'synology' }}
+    timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          clean: true
+      - run: python3 scripts/adaptermux_v2_smoke_test.py
+      - run: python3 scripts/adaptermux_v2_addon_commands_test.py
+
   tinygo:                                    # ebusgo and ebusreg only
     # fork pull requests never run on the persistent runners
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || 'synology' }}

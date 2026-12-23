@@ -1,0 +1,223 @@
+{
+  "about": "Synthetic answers of the gateway read surfaces for the offline tests of scripts/adaptermux_v2_smoke.py. Every value is invented; none comes from a bus, a device or a run.",
+  "gateway_source": 113,
+  "status": {
+    "capability": {
+      "active_supported": true,
+      "passive_supported": true,
+      "broadcast_supported": true,
+      "passive_available": true,
+      "passive_state": "available",
+      "endpoint_state": "connected",
+      "tap_connected": true
+    },
+    "feature_flags": {
+      "observe_first_enabled": true,
+      "passive_state_direct_apply": false,
+      "passive_config_direct_apply": false,
+      "external_write_policy": "record_only"
+    },
+    "bus_admission": {
+      "source_selection": {
+        "state": "active",
+        "outcome": "active_probe_passed",
+        "selected_source": 113,
+        "companion_target": 118,
+        "reason": "active_probe_passed"
+      }
+    }
+  },
+  "frames": {
+    "baseline": [
+      {"scope": "active", "source": "0x71", "target": "0x15", "family": "B524", "frame_type": "initiator_target", "count": 40},
+      {"scope": "active", "source": "0x71", "target": "0x08", "family": "B509", "frame_type": "initiator_target", "count": 12},
+      {"scope": "passive", "source": "0x71", "target": "0x15", "family": "B524", "frame_type": "initiator_target", "count": 38},
+      {"scope": "passive", "source": "0x10", "target": "0x08", "family": "B509", "frame_type": "initiator_target", "count": 200},
+      {"scope": "passive", "source": "0x10", "target": "0xfe", "family": "0700", "frame_type": "broadcast", "count": 50},
+      {"scope": "passive", "source": "0x10", "target": "0x08", "family": "B511", "frame_type": "abandoned_partial", "count": 3}
+    ],
+    "flow": [
+      {"scope": "active", "source": "0x71", "target": "0x15", "family": "B524", "frame_type": "initiator_target", "count": 46},
+      {"scope": "active", "source": "0x71", "target": "0x08", "family": "B509", "frame_type": "initiator_target", "count": 14},
+      {"scope": "passive", "source": "0x71", "target": "0x15", "family": "B524", "frame_type": "initiator_target", "count": 44},
+      {"scope": "passive", "source": "0x10", "target": "0x08", "family": "B509", "frame_type": "initiator_target", "count": 207},
+      {"scope": "passive", "source": "0x10", "target": "0xfe", "family": "0700", "frame_type": "broadcast", "count": 52},
+      {"scope": "passive", "source": "0x10", "target": "0x08", "family": "B511", "frame_type": "abandoned_partial", "count": 3},
+      {"scope": "passive", "source": "0xf7", "target": "0x15", "family": "0704", "frame_type": "initiator_target", "count": 3}
+    ]
+  },
+  "metrics": {
+    "baseline": {
+      "common": [
+        ["ebus_passive_completed_transactions_total", {}, 288],
+        ["external_write_policy_state", {"policy": "invalidate_only"}, 0],
+        ["external_write_policy_state", {"policy": "record_only"}, 1],
+        ["external_write_policy_state", {"policy": "record_and_invalidate"}, 0]
+      ],
+      "mux": [
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "active_read_timeout"}, 1],
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "max_ownership"}, 1],
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "syn_timeout"}, 2],
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "transaction_done"}, 52],
+        ["ebus_adaptermux_foreign_initiator_releases_total", {}, 4],
+        ["ebus_adaptermux_escape_pair_verify_failures_total", {"step": "lead"}, 0],
+        ["ebus_adaptermux_escape_pair_verify_failures_total", {"step": "suffix"}, 0],
+        ["ebus_adaptermux_active_arbitration_held", {}, 1]
+      ]
+    },
+    "flow": {
+      "common": [
+        ["ebus_passive_completed_transactions_total", {}, 300],
+        ["external_write_policy_state", {"policy": "invalidate_only"}, 0],
+        ["external_write_policy_state", {"policy": "record_only"}, 1],
+        ["external_write_policy_state", {"policy": "record_and_invalidate"}, 0]
+      ],
+      "mux": [
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "active_read_timeout"}, 1],
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "max_ownership"}, 1],
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "syn_timeout"}, 2],
+        ["ebus_adaptermux_transaction_endings_total", {"reason": "transaction_done"}, 60],
+        ["ebus_adaptermux_foreign_initiator_releases_total", {}, 4],
+        ["ebus_adaptermux_escape_pair_verify_failures_total", {"step": "lead"}, 0],
+        ["ebus_adaptermux_escape_pair_verify_failures_total", {"step": "suffix"}, 0],
+        ["ebus_adaptermux_active_arbitration_held", {}, 0]
+      ]
+    }
+  },
+  "adaptermux_signals": {
+    "about": "Synthetic AdapterMux series that AD04, AD07 and AD09 read in addition to the mux rows above. The gateway does not publish the discontinuity, reconnect, contended-selection and retained-bid series; the tests serve them to show how the checks judge once it does.",
+    "baseline": [
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "gateway"}, 2],
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "passive"}, 2],
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "external-a"}, 1],
+      ["ebus_adaptermux_upstream_reconnects_total", {}, 3],
+      ["ebus_adaptermux_contended_selections_total", {"winner": "gateway"}, 20],
+      ["ebus_adaptermux_contended_selections_total", {"winner": "external"}, 0],
+      ["ebus_adaptermux_retained_bids_total", {"result": "granted"}, 20],
+      ["ebus_adaptermux_retained_bids_total", {"result": "failed"}, 0],
+      ["ebus_adaptermux_retained_bids_total", {"result": "withdrawn"}, 0]
+    ],
+    "discontinuity": [
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "gateway"}, 3],
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "passive"}, 3],
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "external-a"}, 2],
+      ["ebus_adaptermux_upstream_reconnects_total", {}, 4],
+      ["ebus_adaptermux_contended_selections_total", {"winner": "gateway"}, 20],
+      ["ebus_adaptermux_contended_selections_total", {"winner": "external"}, 0],
+      ["ebus_adaptermux_retained_bids_total", {"result": "granted"}, 20],
+      ["ebus_adaptermux_retained_bids_total", {"result": "failed"}, 0],
+      ["ebus_adaptermux_retained_bids_total", {"result": "withdrawn"}, 0]
+    ],
+    "flow": [
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "gateway"}, 3],
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "passive"}, 3],
+      ["ebus_adaptermux_session_discontinuities_total", {"session": "external-a"}, 2],
+      ["ebus_adaptermux_upstream_reconnects_total", {}, 4],
+      ["ebus_adaptermux_contended_selections_total", {"winner": "gateway"}, 26],
+      ["ebus_adaptermux_contended_selections_total", {"winner": "external"}, 0],
+      ["ebus_adaptermux_retained_bids_total", {"result": "granted"}, 26],
+      ["ebus_adaptermux_retained_bids_total", {"result": "failed"}, 0],
+      ["ebus_adaptermux_retained_bids_total", {"result": "withdrawn"}, 0]
+    ]
+  },
+  "vars": {
+    "baseline": {
+      "observe_first_dedup_adjudications_total": {"matched_active_duplicate": 38, "unmatched_third_party": 250}
+    },
+    "flow": {
+      "observe_first_dedup_adjudications_total": {"matched_active_duplicate": 44, "unmatched_third_party": 259}
+    }
+  },
+  "semantic": {
+    "about": "Answers in the shapes of the GraphQL root system and of the MCP tools driver_namespaces_list, driver_members_list and driver_member_get. Node identifiers, instance names, cuts and page tokens are opaque invented strings. The member record is the value of query.system of the namespace ebusreg; the tests encode it as the gateway does.",
+    "state": {
+      "system_off": false,
+      "maintenance_active": false,
+      "water_pressure": 1.6,
+      "flow_temperature": 34.5,
+      "outdoor_temperature": 7.5,
+      "outdoor_temperature_daily_average": 6.0
+    },
+    "drifted_state": {
+      "system_off": false,
+      "maintenance_active": false,
+      "water_pressure": 1.6,
+      "flow_temperature": 34.5,
+      "outdoor_temperature": 12.0,
+      "outdoor_temperature_daily_average": 6.0
+    },
+    "mcp_contract": {"name": "helianthus-ebus-mcp", "major": 1, "minor": 0},
+    "other_mcp_contract": {"name": "helianthus-ebus-mcp", "major": 1, "minor": 1},
+    "namespaces": {
+      "cut": "cut-roster",
+      "root": "installation-a",
+      "namespaces": [
+        {"owner": "synthetic", "namespace": "other", "instances": ["other-a"]},
+        {"owner": "ebusreg", "namespace": "ebusreg", "instances": ["instance-a"]}
+      ]
+    },
+    "member_pages": [
+      {
+        "node": "installation-a",
+        "page_token": "",
+        "answer": {
+          "cut": "cut-root",
+          "members": [
+            {"kind": "node", "node": "installation-a/instance-a", "descriptor": {}}
+          ]
+        }
+      },
+      {
+        "node": "installation-a/instance-a",
+        "page_token": "",
+        "answer": {
+          "cut": "cut-instance",
+          "members": [
+            {"key": {"namespace": "ebusreg", "instance": "instance-a", "node": "installation-a/instance-a", "local": "query.dhw"}, "kind": "attribute", "mode": "retained", "descriptor": {}}
+          ],
+          "next": "page-2"
+        }
+      },
+      {
+        "node": "installation-a/instance-a",
+        "page_token": "page-2",
+        "answer": {
+          "cut": "cut-instance",
+          "members": [
+            {"key": {"namespace": "ebusreg", "instance": "instance-a", "node": "installation-a/instance-a", "local": "query.system"}, "kind": "attribute", "mode": "retained", "descriptor": {}}
+          ]
+        }
+      }
+    ],
+    "member_record": {
+      "config": {
+        "adaptive_heating_curve_enabled": null,
+        "dhw_flow_temperature_setpoint_maximum": null,
+        "dhw_outdoor_bivalence_temperature_limit": null,
+        "dhw_outdoor_bivalence_temperature_limit_bound": null,
+        "heating_flow_temperature_setpoint_maximum_at_heat_pump_fault": null,
+        "heating_outdoor_alternative_temperature_limit": null,
+        "heating_outdoor_bivalence_temperature_limit": null,
+        "installer_access_code": null,
+        "installer_name": null,
+        "installer_phone_number": null,
+        "maintenance_date": null,
+        "room_humidity_limit_maximum": null
+      },
+      "gateway_brand": null,
+      "gateway_vendor": null,
+      "properties": {"functional_module_configuration_code": null, "hydraulic_scheme_code": null},
+      "resource_id": null,
+      "state": {
+        "system_off": false,
+        "maintenance_active": false,
+        "water_pressure": 1.6,
+        "flow_temperature": 34.5,
+        "outdoor_temperature": 7.5,
+        "outdoor_temperature_daily_average": 6.0,
+        "dhw_cylinder_top_temperature": null,
+        "dhw_cylinder_bottom_temperature": null
+      }
+    }
+  }
+}

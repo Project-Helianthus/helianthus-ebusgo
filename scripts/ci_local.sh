@@ -52,6 +52,10 @@ echo "==> transport gate"
 bash ./scripts/transport_gate_test.sh
 ./scripts/transport_gate.sh
 
+echo "==> python tests"
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/adaptermux_v2_smoke_test.py
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/adaptermux_v2_addon_commands_test.py
+
 if command -v tinygo >/dev/null 2>&1; then
   echo "==> tinygo build (main packages)"
   toolchain="${TINYGO_GOTOOLCHAIN:-go1.25.0}"
