@@ -227,8 +227,12 @@ func (m *Mux) readInfo(id transport.AdapterInfoID, cancel <-chan struct{}, use f
 			}
 			m.infoInFlight = r
 		}
+		// An exchange that already has its outcome was overtaken by a reset
+		// before this caller could join it: only wait for the adapter, the
+		// outcome belongs to the earlier callers.
+		overtaken := r.finished
 		wake := r.done
-		if r.finished {
+		if overtaken {
 			wake = r.free
 		}
 		expired := time.NewTimer(time.Until(r.expires))
@@ -254,7 +258,7 @@ func (m *Mux) readInfo(id transport.AdapterInfoID, cancel <-chan struct{}, use f
 		}
 
 		m.infoCacheMu.Lock()
-		if m.infoResets == resets && r.id == id && r.finished && r.err != nil {
+		if !overtaken && m.infoResets == resets && r.id == id && r.finished && r.err != nil {
 			m.infoCacheMu.Unlock()
 			return r.err
 		}

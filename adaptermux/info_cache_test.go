@@ -858,6 +858,68 @@ func TestInfoRequestInFlightAtReset(t *testing.T) {
 	}
 }
 
+// The exchange a reset overtook still holds the adapter while its reply drains.
+// A request for the same field made after the boundary waits for it, but must
+// not end with its outcome.
+func TestInfoRequestSameFieldAfterReset(t *testing.T) {
+	version := transport.AdapterInfoVersion
+	for _, late := range []bool{false, true} {
+		for _, gateway := range []bool{false, true} {
+			name := "no reply"
+			if late {
+				name = "late reply"
+			}
+			if gateway {
+				name += "/gateway"
+			} else {
+				name += "/session"
+			}
+			t.Run(name, func(t *testing.T) {
+				adapter := newInfoAdapter(t)
+				m, sessions := startInfoMux(t, adapter, 1)
+				client := sessions[0]
+				resetInfoMux(t, adapter, sessions)
+
+				adapter.set(0, true)
+				var result <-chan infoResult
+				if gateway {
+					result = requestActiveInfoAsync(m, version)
+				} else {
+					client.request(t, version)
+				}
+				adapter.waitHeld(t, version)
+				_, before := adapter.counts()
+
+				adapter.set(1, false)
+				resetInfoMux(t, adapter, sessions)
+				if gateway {
+					if got := awaitInfo(t, result); !errors.Is(got.err, ebuserrors.ErrAdapterReset) {
+						t.Fatalf("RequestInfo = %x, %v, want ErrAdapterReset", got.data, got.err)
+					}
+					result = requestActiveInfoAsync(m, version)
+				} else {
+					client.request(t, version)
+				}
+				if late {
+					adapter.send(t, infoFrames(infoValue(version, 0)))
+				}
+
+				if gateway {
+					got := awaitInfo(t, result)
+					if got.err != nil || !bytes.Equal(got.data, infoValue(version, 1)) {
+						t.Fatalf("RequestInfo after RESETTED = %x, %v", got.data, got.err)
+					}
+				} else {
+					client.expectInfo(t, infoValue(version, 1))
+				}
+				if _, after := adapter.counts(); after[version]-before[version] != 1 {
+					t.Fatalf("version requests after RESETTED = %d, want 1", after[version]-before[version])
+				}
+			})
+		}
+	}
+}
+
 func TestInfoRequestUnanswered(t *testing.T) {
 	adapter := newInfoAdapter(t)
 	m, sessions := startInfoMux(t, adapter, 1)
