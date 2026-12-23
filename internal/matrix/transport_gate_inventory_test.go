@@ -41,7 +41,7 @@ func TestTransportGateDeclarationRenderingCoversEveryCellField(t *testing.T) {
 		"category":   func(cases []TopologyCase) { category := CategoryRespec; cases[0].AdapterMux.Reserved = &category },
 		"executable": func(cases []TopologyCase) {
 			cases[len(cases)-1].AdapterMux.Reserved = nil
-			cases[4].AdapterMux.Reserved = nil
+			cases[19].AdapterMux.Reserved = nil
 		},
 		"cell count":  func(cases []TopologyCase) {},
 		"xf reason":   func(cases []TopologyCase) {},
@@ -75,6 +75,58 @@ func TestTransportGateDeclarationRenderingCoversEveryCellField(t *testing.T) {
 				t.Fatalf("mutating the %s does not change the rendered declaration", name)
 			}
 		})
+	}
+}
+
+// The smoke command names the inventory version whose cells it judges.
+func TestSmokeCommandDeclaresTheAdapterMuxV2InventoryVersion(t *testing.T) {
+	t.Parallel()
+
+	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "adaptermux_v2_smoke.py"))
+	if err != nil {
+		t.Fatalf("read smoke command: %v", err)
+	}
+	want := fmt.Sprintf("\nINVENTORY_VERSION = %q\n", AdapterMuxV2InventoryVersion)
+	if count := strings.Count(string(script), want); count != 1 {
+		t.Fatalf("smoke command declares %q %d times; want once", strings.TrimSpace(want), count)
+	}
+}
+
+// The runner README states the number of cells of each category and of the
+// executable cells.
+func TestRunnerReadmeCountsTheAdapterMuxV2Categories(t *testing.T) {
+	t.Parallel()
+
+	readme, err := os.ReadFile(filepath.Join("..", "..", "cmd", "matrix-runner", "README.md"))
+	if err != nil {
+		t.Fatalf("read runner README: %v", err)
+	}
+	counts := map[string]int{}
+	executable := 0
+	for _, testCase := range GenerateAdapterMuxV2Cases("") {
+		if reserved := testCase.AdapterMux.Reserved; reserved != nil {
+			counts[reserved.ID]++
+			continue
+		}
+		executable++
+	}
+	rows := 0
+	for _, line := range strings.Split(string(readme), "\n") {
+		if !strings.HasPrefix(line, "| BI-") && !strings.HasPrefix(line, "| PL-") {
+			continue
+		}
+		rows++
+		fields := strings.Split(strings.Trim(line, "|"), "|")
+		id := strings.TrimSpace(fields[0])
+		if got, want := strings.TrimSpace(fields[len(fields)-1]), fmt.Sprint(counts[id]); got != want {
+			t.Errorf("README counts %s cells of %s; the inventory has %s", got, id, want)
+		}
+	}
+	if rows != len(counts) {
+		t.Errorf("README lists %d categories; the inventory has %v", rows, counts)
+	}
+	if want := fmt.Sprintf("The %d executable cells", executable); !strings.Contains(string(readme), want) {
+		t.Errorf("README lacks %q", want)
 	}
 }
 
@@ -133,7 +185,7 @@ func TestTransportGateAcceptsTheRunnersReport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gate check: %v: %s", err, output)
 	}
-	if !strings.HasPrefix(string(output), "transport gate: PASS (suite=adaptermux-v2, matrix_inventory_version=2, total=173;") {
+	if !strings.HasPrefix(string(output), "transport gate: PASS (suite=adaptermux-v2, matrix_inventory_version=3, total=173;") {
 		t.Fatalf("gate check did not accept the runner's report:\n%s", output)
 	}
 }
@@ -153,7 +205,7 @@ func renderGateDeclaration(cases []TopologyCase, bi02Reason string, expectedFail
 	fmt.Fprintf(&builder, "    %q: (%q, %q),\n", "BI-01", caseOutcomeBlocked, infraReasonAdapterNoSignal)
 	bi02 := CategoryBI02
 	bi02.Reason = bi02Reason
-	for _, category := range []ReservedCategory{bi02, CategoryPL01, CategoryPL02, CategoryPL03, CategoryPL04} {
+	for _, category := range []ReservedCategory{bi02, CategoryPL01, CategoryPL02, CategoryPL04} {
 		if !category.GateAccepts {
 			continue
 		}

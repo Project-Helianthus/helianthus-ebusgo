@@ -74,7 +74,7 @@ import json
 import sys
 
 # BEGIN adaptermux-v2 inventory declaration
-INVENTORY_VERSION = "2"
+INVENTORY_VERSION = "3"
 SUITE = "adaptermux-v2"
 # Accepted categories: the outcome a cell of the category carries and the
 # reason string it must name. BI-01 applies to executable cells only.
@@ -83,7 +83,6 @@ CATEGORIES = {
     "BI-02": ("blocked-infra", "uart_direct_hardware_absent"),
     "PL-01": ("planned", "mux_southbound_plain_not_implemented"),
     "PL-02": ("planned", "mux_local_responder_not_implemented"),
-    "PL-03": ("planned", "mux_raw_symbol_forwarding_not_implemented"),
     "PL-04": ("planned", "fifo_order_superseded_by_address_priority"),
 }
 EXPECTED_FAILURES = {
@@ -96,13 +95,13 @@ ENS-AD01 ENS ens AD01 -
 ENS-AD02 ENS ens AD02 -
 ENS-AD03 ENS ens AD03 -
 ENS-AD04 ENS ens AD04 -
-ENS-AD05 ENS ens AD05 PL-03
+ENS-AD05 ENS ens AD05 -
 ENS-AD06 ENS ens AD06 -
 ENS-AD07 ENS ens AD07 -
-ENS-AD08 ENS ens AD08 PL-03
+ENS-AD08 ENS ens AD08 -
 ENS-AD09 ENS ens AD09 -
 ENS-AD10 ENS ens AD10 -
-ENS-AD12 ENS ens AD12 PL-03
+ENS-AD12 ENS ens AD12 -
 ENS-PX01 ENS ens PX01 -
 ENS-PX02 ENS ens PX02 -
 ENS-PX03 ENS ens PX03 -
@@ -120,13 +119,13 @@ ENH-AD01 ENH enh AD01 -
 ENH-AD02 ENH enh AD02 -
 ENH-AD03 ENH enh AD03 -
 ENH-AD04 ENH enh AD04 -
-ENH-AD05 ENH enh AD05 PL-03
+ENH-AD05 ENH enh AD05 -
 ENH-AD06 ENH enh AD06 -
 ENH-AD07 ENH enh AD07 -
-ENH-AD08 ENH enh AD08 PL-03
+ENH-AD08 ENH enh AD08 -
 ENH-AD09 ENH enh AD09 -
 ENH-AD10 ENH enh AD10 -
-ENH-AD12 ENH enh AD12 PL-03
+ENH-AD12 ENH enh AD12 -
 ENH-PX01 ENH enh PX01 -
 ENH-PX02 ENH enh PX02 -
 ENH-PX03 ENH enh PX03 -
@@ -378,7 +377,7 @@ for case_id in order:
         if infra_reason != CATEGORIES["BI-01"][1]:
             problems.append("%s: blocked-infra with unaccepted reason %s" % (case_id, infra_reason or "missing"))
     elif outcome == "planned":
-        problems.append("%s: planned outside PL-01..PL-04 (reason %s)" % (case_id, planned_reason or "missing"))
+        problems.append("%s: planned outside PL-01, PL-02 and PL-04 (reason %s)" % (case_id, planned_reason or "missing"))
     else:
         problems.append("%s: unknown outcome %r" % (case_id, outcome))
 

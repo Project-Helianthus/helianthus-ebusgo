@@ -472,7 +472,7 @@ func (runner *Runner) executeAdapterMuxCase(
 					clientResult = runner.clientNotStarted(testCase, logDir, err)
 					return
 				}
-				clientResult = runner.runClientWorkload(caseCtx, testCase, logDir)
+				clientResult = runner.runClientWorkload(caseCtx, testCase, logDir, smokeDone)
 			}()
 		}
 		smokeResult := runner.runPlannedCommand(caseCtx, commandLogPath, "smoke", runner.options.SmokeCommand, true, env)
@@ -634,8 +634,9 @@ func allowlistedRequestTypes() []RequestType {
 }
 
 // runClientWorkload drives the cell's northbound client and records its
-// result in logs/client.json.
-func (runner *Runner) runClientWorkload(ctx context.Context, testCase TopologyCase, logDir string) commandResult {
+// result in logs/client.json. smokeDone is closed when the smoke command has
+// ended, which closes the case window of a listen-only client.
+func (runner *Runner) runClientWorkload(ctx context.Context, testCase TopologyCase, logDir string, smokeDone <-chan struct{}) commandResult {
 	cell := testCase.AdapterMux
 	recordPath := filepath.Join(logDir, "client.json")
 	result := commandResult{
@@ -649,9 +650,20 @@ func (runner *Runner) runClientWorkload(ctx context.Context, testCase TopologyCa
 	var err error
 	switch cell.NorthboundClient {
 	case NorthboundSyntheticENH:
-		record, err = runner.runContenderStimulus(ctx, cell.Invariant)
+		switch cell.Invariant {
+		case invariantEchoPair:
+			record, err = runner.runEchoPair(ctx)
+		case invariantEscapedReads:
+			record, err = runner.runEscapedReads(ctx)
+		default:
+			record, err = runner.runContenderStimulus(ctx, cell.Invariant)
+		}
 	case NorthboundEbusd:
-		record, err = runner.runEbusdClient(ctx)
+		if cell.Invariant == invariantBroadcastListen {
+			record, err = runner.runBroadcastListener(ctx, smokeDone)
+		} else {
+			record, err = runner.runEbusdClient(ctx)
+		}
 	case NorthboundVRCExplorer:
 		record, err = runner.runExplorerClient(ctx, logDir)
 	default:

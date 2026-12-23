@@ -41,6 +41,14 @@ It never sends a mutation, never calls a tool that writes and never invokes a
 bus method. Every run writes one JSON object, smoke_evidence.json, into the
 case directory.
 
+It judges the cells of one matrix inventory version (INVENTORY_VERSION) and
+refuses a case whose configs/workload.json names another one. Three cells also
+have a client workload that the runner judges; this command adds the gateway's
+own view. AD05 needs broadcast frames on the passive path over the whole case
+window. AD08 needs identification frames from two external initiators. AD12
+needs register reads of an external initiator on the passive path and no
+escape-pair verification failure over the whole case window.
+
 Exit statuses: 0 pass, 1 fail, 2 usage error (missing or invalid context),
 3 refused (an invariant this command cannot judge), 4 signal missing (the
 gateway does not publish a series the check still requires).
@@ -65,6 +73,8 @@ EXIT_SIGNAL_MISSING = 4
 
 EVIDENCE_FILE = "smoke_evidence.json"
 EVIDENCE_SCHEMA = "adaptermux-v2-smoke/1"
+# The matrix inventory version whose cells this command judges.
+INVENTORY_VERSION = "3"
 
 # The variables matrix-runner sets for the smoke command, read under the same
 # names (internal/matrix/runner.go and runner_adaptermux.go).
@@ -116,6 +126,9 @@ ROW_TOKEN = {"ens": "ENS", "enh": "ENH", "udp": "UDP", "tcp": "TCP", "ebusd-tcp"
 GT0 = "greater_than_zero"
 EQ0 = "equal_to_zero"
 EQ1 = "equal_to_one"
+GE2 = "at_least_two"
+
+BROADCAST_ADDRESS = "0xfe"
 
 FLOW_ACTIVE = (("active_frames", GT0), ("mux_transactions_done", GT0))
 CONTENTION = FLOW_ACTIVE + (("external_identification_frames", GT0),)
@@ -210,15 +223,22 @@ CHECKS = {
              "signals": ADAPTER_ACTION_SIGNALS, "discontinuity": True,
              "operator_action": "reset the adapter",
              "requires": ADAPTER_ACTION_REQUIRES},
+    "AD05": {"composition": "mux", "rows": ("ens", "enh"), "passive_tap": True, "full_window": True,
+             "requires": (("passive_broadcast_frames", GT0),)},
     "AD06": {"composition": "mux", "rows": ("ens", "enh"), "requires": CONTENTION},
     "AD07": {"composition": "mux", "rows": ("ens", "enh"), "signals": PRIORITY_SIGNALS,
              "priority": True, "requires": PRIORITY_REQUIRES},
+    "AD08": {"composition": "mux", "rows": ("ens", "enh"),
+             "requires": CONTENTION + (("external_identification_initiators", GE2),)},
     "AD09": {"composition": "mux", "rows": ("ens", "enh"), "passive_tap": True,
              "signals": ADAPTER_ACTION_SIGNALS, "discontinuity": True,
              "operator_action": "disconnect the adapter's host link and reconnect it",
              "requires": ADAPTER_ACTION_REQUIRES},
     "AD10": {"composition": "mux", "rows": ("ens", "enh"), "requires": FLOW_ACTIVE,
              "semantic": True, "paired": True},
+    "AD12": {"composition": "mux", "rows": ("ens", "enh"),
+             "requires": FLOW_ACTIVE + (("external_register_read_frames", GT0),
+                                        ("mux_escape_pair_verify_failures", EQ0))},
     "PX01": {"composition": "mux", "rows": ("ens", "enh"),
              "requires": CONTENTION + (("mux_endings_max_ownership", EQ0),)},
     "PX02": {"composition": "mux", "rows": ("ens", "enh"),
@@ -243,9 +263,6 @@ RESERVED = {
     "PX06": "fifo_order_superseded_by_address_priority",
     "PX07": "fifo_order_superseded_by_address_priority",
     "PX08": "fifo_order_superseded_by_address_priority",
-    "AD05": "mux_raw_symbol_forwarding_not_implemented",
-    "AD08": "mux_raw_symbol_forwarding_not_implemented",
-    "AD12": "mux_raw_symbol_forwarding_not_implemented",
     "PX09": "mux_local_responder_not_implemented",
     "PX10": "mux_local_responder_not_implemented",
     "PX11": "mux_local_responder_not_implemented",
@@ -550,6 +567,11 @@ def frame_measures(baseline, current, own):
         baseline, current, lambda key: key[0] == "passive" and key[1] != own)
     measures["external_identification_frames"] = frame_delta(
         baseline, current, lambda key: key[0] == "passive" and key[1] != own and key[3] == "0704")
+    measures["external_identification_initiators"] = float(len(external_initiators(baseline, current, own)))
+    measures["passive_broadcast_frames"] = frame_delta(
+        baseline, current, lambda key: key[0] == "passive" and key[1] != own and key[2] == BROADCAST_ADDRESS)
+    measures["external_register_read_frames"] = frame_delta(
+        baseline, current, lambda key: key[0] == "passive" and key[1] != own and str(key[3]).upper() == "B524")
     return measures
 
 
@@ -849,6 +871,21 @@ def read_workload(context):
         return None
 
 
+def check_inventory_version(context):
+    """Refuse a case of another inventory version; its cells may differ.
+
+    A missing or unreadable configs/workload.json is left to the write guard,
+    which fails the cell.
+    """
+    workload = read_workload(context)
+    if workload is None:
+        return
+    version = workload.get("matrix_inventory_version")
+    if version != INVENTORY_VERSION:
+        raise RefusalError("configs/workload.json names matrix inventory version " + str(version)
+                           + ", this command judges version " + INVENTORY_VERSION)
+
+
 def check_write_guard(context, sample):
     declared = context["external_write_policy"]
     reported = (status_of(sample).get("feature_flags") or {}).get("external_write_policy")
@@ -885,6 +922,8 @@ def rule_met(rule, value):
         return False
     if rule == GT0:
         return value > 0
+    if rule == GE2:
+        return value >= 2
     return value == (1 if rule == EQ1 else 0)
 
 
@@ -902,6 +941,8 @@ def judge_requirements(check, measures, unmeasured=None):
             reasons.append(name + " cannot be measured: " + why)
         elif rule == EQ1:
             reasons.append(name + " is " + format_number(value) + " during the case window; it must be exactly 1")
+        elif rule == GE2:
+            reasons.append(name + " is " + format_number(value) + " during the case window; it must be at least 2")
         elif rule == EQ0:
             reasons.append(name + " moved by " + format_number(value) + " during the case window; it must stay")
         else:
@@ -915,8 +956,7 @@ def format_number(value):
 
 def flow_ready(check, measures):
     for name, rule in check["requires"]:
-        value = measures.get(name)
-        if rule == GT0 and (value is None or value <= 0):
+        if rule in (GT0, GE2) and not rule_met(rule, measures.get(name)):
             return False
     return True
 
@@ -942,7 +982,7 @@ def observe_window(urls, settings, check, clock, announce=None, ready_file=""):
     sample, before any operator action is announced and before the readiness
     file is created, so no client workload starts for it.
     """
-    full_window = (any(rule in (EQ0, EQ1) for _, rule in check["requires"])
+    full_window = (any(rule in (EQ0, EQ1) for _, rule in check["requires"]) or check.get("full_window")
                    or check.get("discontinuity") or check.get("priority") or check.get("operator_action"))
     baseline = take_sample(urls, settings)
     missing = missing_signals(check, baseline)
@@ -1359,7 +1399,7 @@ def base_evidence(context):
             "candidate", "hardware_setup", "cell_class", "suite", "case_kind", "target",
             "gateway_transport", "ebusd_transport", "uses_ebusd", "invariant_family",
             "northbound_client")
-    evidence = {"schema": EVIDENCE_SCHEMA}
+    evidence = {"schema": EVIDENCE_SCHEMA, "matrix_inventory_version": INVENTORY_VERSION}
     evidence.update({key: context.get(key, "") for key in keys})
     return evidence
 
@@ -1397,6 +1437,7 @@ def run(environ, stream=sys.stdout, clock=time):
     evidence = base_evidence(context)
     try:
         check = resolve_check(context)
+        check_inventory_version(context)
     except RefusalError as error:
         return finish(context, evidence, EXIT_REFUSED, ["refused: " + str(error)], stream)
     try:
