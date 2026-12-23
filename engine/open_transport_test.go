@@ -408,8 +408,8 @@ func TestOpenTransportWithENHConnWrapperPipe(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, peer := net.Pipe()
-			defer conn.Close()
-			defer peer.Close()
+			defer func() { _ = conn.Close() }()
+			defer func() { _ = peer.Close() }()
 			if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				t.Fatal(err)
 			}

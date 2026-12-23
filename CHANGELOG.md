@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Plan and run the `adaptermux-v2` adapter conformance matrix (173 cells) from
+  this repository with `cmd/matrix-runner`. `scripts/transport_gate.sh` now
+  reads that matrix report (`index.json`) from `TRANSPORT_MATRIX_REPORT`, names
+  missing, unknown and duplicate cells, and remains a recorded level that never
+  blocks.
+
 - Let callers decorate an engine-dialed ENH connection before INIT with
   `engine.OpenTransportWithENHConnWrapper`, while the engine handles dialing,
   TCP setup, and connection cleanup.

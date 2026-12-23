@@ -1,0 +1,253 @@
+# matrix-runner
+
+`matrix-runner` plans and runs `adaptermux-v2`, the two-axis transport
+conformance matrix of the AdapterMux ([`adaptermux/`](../../adaptermux)): 173
+cells. It writes one directory per case (`configs/`, `logs/runner.log`,
+`verdict.json`) and an `index.json` under `--output-dir`. The case inventory,
+the clients, the synthetic contender, the ebusd relay and the write guard are
+in [`internal/matrix`](../../internal/matrix).
+
+Without `--execute` it is a dry run: nothing is executed, and each log of an
+executable cell lists the commands a real run would execute.
+
+```sh
+go run ./cmd/matrix-runner --output-dir results-plan
+```
+
+The schema is defined in
+[M7-adaptermux-conformance-matrix.md](https://github.com/Project-Helianthus/helianthus-gateway/blob/main/matrix/M7-adaptermux-conformance-matrix.md).
+The runner starts processes and opens sockets, so it needs a host system; a
+TinyGo build only refuses to run.
+
+## Inventory
+
+Case IDs are `<TRANSPORT>-<INVARIANT>`. Transports in axis-1 order are `ENS`,
+`ENH`, `UDP`, `TCP`, `UARTENS`, `UARTENH` and `UARTRAW`. Each transport has
+AD01–AD10, AD12, PX01–PX12 and CX01. The compatibility cells come last:
+`ENS-DS01`, `ENH-DS01`, `UDP-DS01`, `TCP-DS01` and `EBUSD-ES01`.
+`matrix_inventory_version` is `2`. Adding, removing or renaming a cell, or
+changing a cell's assertion, category or workload, bumps it.
+
+Reserved cells are written without executing any command. When a cell matches
+more than one category, the first matching row below wins:
+
+| Category | Outcome | Reason | Cells |
+|---|---|---|---|
+| BI-02 | `blocked-infra` (`infra_reason`) | `uart_direct_hardware_absent` | every `UART*` cell |
+| PL-01 | `planned` (`planned_reason`) | `mux_southbound_plain_not_implemented` | every `UDP-*`, `TCP-*` grid cell |
+| PL-02 | `planned` | `mux_local_responder_not_implemented` | `*-PX09`, `*-PX10`, `*-PX11` |
+| PL-03 | `planned` | `mux_raw_symbol_forwarding_not_implemented` | `ENS`/`ENH` × AD05, AD08, AD12 |
+| PL-04 | `planned` | `fifo_order_superseded_by_address_priority` | `ENS`/`ENH` × PX05–PX08 |
+
+PL-04 holds the cells that assert FIFO registration order between external
+contenders: address priority replaced FIFO order
+([adapter-arbitration-decision.md](https://github.com/Project-Helianthus/helianthus-gateway/blob/main/docs/architecture/adapter-arbitration-decision.md)),
+so they stay reserved until they are re-specified for address priority. The
+category RS (`cell_awaiting_respecification`, not accepted by the gate) stays
+defined for a future re-specification, and no cell carries it.
+
+The expected-failure inventory is fixed: XF-01 on `TCP-CX01` only, and no
+option changes it. The 33 executable cells are `ENS`/`ENH` × AD01, AD02, AD03,
+AD04, AD06, AD07, AD09, AD10, PX01–PX04, PX12, CX01, plus the five
+compatibility cells.
+
+## Flags
+
+| Flag | Meaning |
+|---|---|
+| `--output-dir <path>` | matrix output directory (default `results`) |
+| `--cases <ids>` | comma-separated case IDs (default: every selected case) |
+| `--execute` | execute commands instead of planning them |
+| `--transports ENS,ENH` | run only the cells of these transports, which one hardware setup serves; `EBUSD-ES01` goes with `ENH` |
+| `--session-id <label>` | opaque session label, shared by every invocation of one session |
+| `--candidate <label>` | opaque candidate label, shared by every invocation of one session |
+| `--target local\|ha-addon` | execution target (default `local`); must be given explicitly with `--transports` |
+| `--hardware-setup <label>` | opaque label of the setup that runs the selected transports |
+| `--settle-delay <duration>` | delay after service startup (default 3s) |
+| `--case-timeout <duration>` | per-case timeout (default 2m, 0 disables it) |
+| `--start-gateway`, `--stop-gateway` | shell commands that start and stop the gateway |
+| `--start-ebusd`, `--stop-ebusd` | shell commands that start and stop ebusd, for the cells that use it |
+| `--smoke-command` | shell command that judges the cell |
+| `--external-client ebusd\|vrc-explorer` | CX01 external client (default `ebusd`) |
+| `--mux-enh-addr host:port` | mux ENH listener for the synthetic contender (PX cells) |
+| `--ebusd-command-addr host:port` | ebusd command port for the ebusd workload and the guarded relay |
+| `--vrc-explorer-command <path>` | VRC Explorer executable for CX01 with `--external-client vrc-explorer` |
+| `--workload-initiator-addr <hex>` | initiator address of the harness clients |
+| `--workload-target-addr <hex>` | target of the identification workload |
+
+`--session-id`, `--candidate` and `--hardware-setup` are required with
+`--transports` and with `--execute`. Labels may contain letters, digits, `.`,
+`_` and `-`, up to 64 characters. An empty label is rejected at start, and so
+is any label containing `:` or `/` (a host and port, or a path). Labels
+are opaque: do not put addresses, serials or other source coordinates in
+them.
+
+## One session, one invocation per setup
+
+```sh
+for setup in ENS ENH UDP TCP; do
+  matrix-runner --execute \
+    --output-dir results-session-a \
+    --transports "$setup" --hardware-setup "setup-$(echo "$setup" | tr A-Z a-z)" \
+    --session-id session-a --candidate candidate-a --target ha-addon \
+    --start-gateway ... --stop-gateway ... --start-ebusd ... --stop-ebusd ... \
+    --smoke-command ... \
+    --mux-enh-addr ... --ebusd-command-addr ... \
+    --workload-initiator-addr f7 --workload-target-addr 15
+done
+matrix-runner --output-dir results-session-a \
+  --transports UARTENS,UARTENH,UARTRAW --hardware-setup setup-none \
+  --session-id session-a --candidate candidate-a --target ha-addon
+```
+
+Each invocation writes only its own case directories. It then rebuilds
+`index.json` from every `verdict.json` in the output directory, in inventory
+order. The invocation fails before running anything, and the rebuild fails
+rather than merging, when the directory holds:
+
+- a verdict from another session, candidate or target;
+- a second hardware setup for a transport;
+- a directory that is not an inventory case, or a verdict whose case ID,
+  suite, southbound transport or invariant disagrees with the inventory;
+- an executed verdict without a setup label.
+
+Re-running a case replaces its directory. Cells that have not run yet are
+missing from the index, so the gate's exact-inventory rule rejects a partial
+aggregate. UART cells record an empty `hardware_setup` because no setup for
+them exists.
+
+## Workloads and pass criteria
+
+Each case's `configs/workload.json` records the cell's class, assertion,
+workload, pass criterion and category. A run sets the usual `MATRIX_*`
+variables, plus `MATRIX_SOUTHBOUND_TRANSPORT`, `MATRIX_INVARIANT`,
+`MATRIX_INVARIANT_FAMILY`, `MATRIX_COMPOSITION`, `MATRIX_NORTHBOUND_CLIENT`,
+`MATRIX_HARDWARE_SETUP`, `MATRIX_SESSION_ID`, `MATRIX_CANDIDATE`,
+`MATRIX_CELL_CLASS`, `MATRIX_OUTPUT_DIR` and `MATRIX_AD10_PAIRED_CASES`. The
+smoke command uses them to run the check for that invariant.
+
+- AD cells and compatibility cells pass when the smoke command exits 0.
+- AD06 also runs the ebusd workload: `state`, `scan ZZ`, and `hex ZZ070400`.
+- AD07 runs the same ebusd workload while the gateway runs its own
+  transactions, so both sessions bid at the same SYN boundaries.
+- AD04 and AD09 are operator adapter actions. The runner names the case and
+  asks for its ID; after the smoke command announces the action (on its
+  output and on the controlling terminal, once its first reading is taken)
+  the operator resets the adapter (AD04) or disconnects the adapter's host
+  link and reconnects it (AD09) inside the case window. The evidence records
+  `operator_cue` as `terminal` or `case_log_only`. The smoke command asks
+  again, at that moment, for the case ID typed on the terminal; without it
+  (skipped, or no terminal) the cell fails and says so in its reasons. Set
+  `MATRIX_SMOKE_WINDOW_SEC` long enough for the action and the recovery.
+- PX cells also run the synthetic ENH contender on the mux ENH listener. It
+  drives the stimulus of the cell's own invariant, then three 07 04
+  identification telegrams through START/SEND, with every echoed symbol and
+  the response CRC verified; the telegrams must complete after the stimulus.
+  `logs/client.json` records the stimulus and what the contender observed.
+
+  | Invariant | Stimulus | The contender requires |
+  |---|---|---|
+  | PX01 | one START and an INFO request, then, once the bid is shown forwarded (see below), a START for a different initiator so the first bid is replaced | a STARTED or FAILED before that proof, or buffered with it, makes the contender bid again, it does not end the stimulus; silence is not proof the bid was forwarded; the replacement is granted once; the workload bids with the replacement initiator; a STARTED or FAILED naming the replaced initiator, or one that no outstanding START explains, fails the cell from the replacement START on, including one that arrives together with the replacement grant, during the workload and until the absorb bound after the replacement |
+  | PX02 | one START and an INFO request, then the session closes once the bid is shown forwarded (see below), leaving it for the absorb barrier | a STARTED or FAILED before that proof, or buffered with it, makes the contender bid again; silence is not proof the bid was forwarded; the next session bids with a different initiator and its telegrams complete; a grant handed out before the barrier absorbed the cancelled bid's result reaches that session as a STARTED or FAILED naming the cancelled initiator, or as one that no outstanding START explains, and fails the cell until the absorb bound after the close |
+  | PX03 | the contender wins the bus, sends the command up to its length byte and stops before the CRC, so no command ACK can come | the bus closes the telegram with SYN; the contender bids again at once |
+  | PX04 | the contender wins the bus and completes its command; a controlled target stops mid-response and SYN arrives while response bytes are still missing | the next bid is granted from that state; a target that delivers its whole response fails the cell |
+  | PX12 | another session has won the bus and sent a command byte; this session sends one SYN without owning the bus | the mux answers `ERROR_HOST` during that transaction, within one client step (5 s) of the SEND even while bus symbols keep arriving |
+
+  The absorb bound is the mux's default START deadline of 5 s: a result of
+  a replaced or cancelled bid can still arrive until then, so PX01 and PX02
+  watch for it that long. The mux selects an idle bid at a received SYN and
+  writes it to the adapter in the same step, but it delivers that SYN to the
+  sessions before the step, so the SYN alone is not proof. The contender
+  writes an INFO request after each START: the mux session answers it only
+  after it queued the bid, so a SYN delivered after the whole answer is one
+  the bid waited for, and the next symbol the mux delivers after that SYN
+  comes after the step that forwarded the bid. Silence is not proof. The replacement initiator, also used by the PX02 workload, is the
+  first of F1, F3, F7, 71, 31, 13, 17, 10, 30, 70 and FF that differs from
+  `--workload-initiator-addr`; choose a setup where no device uses it.
+
+  PX04 needs a controlled target that stops after the response length byte.
+  A target that delivers the whole response fails the cell, because the
+  contender would then be in the response-ACK phase. Every stimulus sends
+  only symbols of an allowlisted identification telegram, or a SYN, so no
+  request other than 07 04 can reach a device.
+- CX01 runs the client chosen with `--external-client`. With `ebusd`, it is
+  the ebusd workload. With `vrc-explorer`, it is a read-only scan whose only
+  endpoint is the guarded ebusd command relay.
+- AD10 compares against the cases in `MATRIX_AD10_PAIRED_CASES`: `S-DS01`, and
+  `EBUSD-ES01` for ENH.
+
+A client's result is written to `logs/client.json`. The cell passes only when
+the smoke command and the client workload both pass.
+
+The client starts only after the smoke command has taken its baseline
+reading. The runner sets `MATRIX_SMOKE_READY_FILE` to `logs/smoke.ready` in
+the case directory and starts the client once that file exists, so the
+client's first frames fall inside the measured window. If the smoke command
+ends without creating it (a refusal, a missing signal, a surface that does
+not answer), the client is not started and the cell fails with
+`client not started`.
+
+## Smoke command
+
+The runner judges a cell with the command given as `--smoke-command`. It gets
+the cell in the `MATRIX_*` variables above and in `MATRIX_CASE_ID`,
+`MATRIX_CASE_DIR`, `MATRIX_CONFIG_DIR`, `MATRIX_LOG_DIR` and
+`MATRIX_EBUSD_COMMAND_ADDR` (the value of `--ebusd-command-addr`; a value
+exported in the runner's environment that differs from the option stops the
+runner at start). The runner passes its own environment on to the command.
+Exit status 0 passes; every other status fails the cell.
+
+The smoke command of this matrix, `scripts/adaptermux_v2_smoke.py`, and the
+add-on target commands (`scripts/adaptermux_v2_addon_*.sh`), which verify the
+gateway and the external client on `--target ha-addon`, are not in this
+repository yet; they follow in a later change. The runner reaches the gateway
+only over the network, through these commands and the two listeners above.
+
+## Write safety
+
+No cell writes to a field device. Every client the harness drives passes an
+allowlist of identification and read requests:
+
+- 07 04 identification;
+- B509 register read (`0D`, `29`);
+- B524 read (`02`/`06` with operation `00`, and `03`);
+- B555 timer read (`A3`–`A5`).
+
+These match the gateway's own request-intent classification. Broadcast
+targets, initiator targets, and every other request are refused.
+
+- The synthetic contender and the ebusd workload check every request before
+  writing the first byte. A single refused request means nothing is sent.
+- The ebusd workload accepts only `state`, `info`, `scan ZZ` and
+  `hex [-s QQ] ZZPBSBNN…`.
+- The VRC Explorer runs only as `scan --transport tcp --preset recommended`
+  against a local relay. The relay checks each command line. A refused line is
+  answered `ERR` locally and never reaches ebusd, and any refusal fails the
+  cell.
+
+No flag overrides the guard. An owner override of the transport gate never
+authorizes live writes.
+
+Class W cells are adapter-side actions: `UDP-DS01`, `TCP-DS01` and the AD04
+and AD09 cells of the `ENS` and `ENH` rows today, and the plain rows once they
+leave PL-01. Immediately
+before such a cell's first command, the runner asks the operator to type the
+case ID. Without that answer the cell fails and no command runs. An
+`--execute` run with a W cell selected is rejected at start unless a
+confirmation prompt is available.
+
+## Transport check
+
+`scripts/transport_gate.sh` reads the report named by
+`TRANSPORT_MATRIX_REPORT`, the `index.json` of a session, when a change
+touches the gated transport or protocol files. It names a missing, unknown or
+duplicate cell and every unaccepted result, and it never blocks: the adapter
+matrix is a recorded level, not a merge condition. The accepted results are
+those of section 4 of the gateway's
+[transport-gate-policy-v2.md](https://github.com/Project-Helianthus/helianthus-gateway/blob/main/docs/testing/transport-gate-policy-v2.md).
+The inventory the script declares is rendered from `internal/matrix` by a test
+there, so the two cannot drift.
+
+```sh
+TRANSPORT_MATRIX_REPORT=results-session-a/index.json ./scripts/transport_gate.sh
+```
