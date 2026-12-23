@@ -48,8 +48,14 @@ func newPassiveTransport() *passiveTransport {
 	}
 }
 
-// deliver is called by the mux's passive callback to feed events.
+// deliver feeds one passive event to the stream.
 func (t *passiveTransport) deliver(event PassiveEvent) {
+	t.offer(event)
+}
+
+// offer is called by the mux's passive callback to feed events. It reports
+// whether the event was queued for the consumer.
+func (t *passiveTransport) offer(event PassiveEvent) bool {
 	var se transport.StreamEvent
 	switch event.Kind {
 	case PassiveEventSymbol:
@@ -80,16 +86,20 @@ func (t *passiveTransport) deliver(event PassiveEvent) {
 		// consumer's reconstructor.
 		se = transport.StreamEvent{Kind: transport.StreamEventReset}
 	default:
-		return
+		return false
 	}
-	t.enqueue(se)
+	return t.offerStream(se)
 }
 
 func (t *passiveTransport) enqueue(se transport.StreamEvent) {
+	t.offerStream(se)
+}
+
+func (t *passiveTransport) offerStream(se transport.StreamEvent) bool {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	t.mu.Unlock()
 
@@ -118,18 +128,20 @@ func (t *passiveTransport) enqueue(se transport.StreamEvent) {
 	if se.Kind == transport.StreamEventReset {
 		select {
 		case t.events <- se:
+			return true
 		case <-t.done:
 		case <-time.After(100 * time.Millisecond):
 			// Consumer too slow — drop reset to unblock mux recovery.
 		}
-		return
+		return false
 	}
 
 	// Regular symbols: non-blocking with overflow drop.
 	select {
 	case t.events <- se:
+		return true
 	case <-t.done:
-		return
+		return false
 	default:
 		// Buffer full -- drop oldest symbol to prevent backpressure.
 		// AM48: never evict a reset event -- resets are non-droppable
@@ -142,9 +154,9 @@ func (t *passiveTransport) enqueue(se transport.StreamEvent) {
 				select {
 				case t.events <- oldest:
 				case <-t.done:
-					return
+					return false
 				}
-				return // drop the new symbol
+				return false // drop the new symbol
 			}
 			// AM28: data was lost — inject a reset marker to signal
 			// the loss boundary to the consumer instead of silently
@@ -159,7 +171,7 @@ func (t *passiveTransport) enqueue(se transport.StreamEvent) {
 			select {
 			case t.events <- transport.StreamEvent{Kind: transport.StreamEventReset}:
 			case <-t.done:
-				return
+				return false
 			default:
 				// Slot refilled by concurrent producer — cannot inject
 				// reset marker. Data loss occurred but is unmarkable.
@@ -167,6 +179,7 @@ func (t *passiveTransport) enqueue(se transport.StreamEvent) {
 		default:
 		}
 	}
+	return false
 }
 
 // ReadByte blocks until a symbol is available. Implements transport.RawTransport.
@@ -218,6 +231,6 @@ func (t *passiveTransport) Close() error {
 // the mux's passive callback automatically.
 func (m *Mux) PassiveTransport() transport.RawTransport {
 	pt := newPassiveTransport()
-	m.SetPassiveCallback(pt.deliver)
+	m.setPassiveDelivery(pt.offer)
 	return pt
 }
