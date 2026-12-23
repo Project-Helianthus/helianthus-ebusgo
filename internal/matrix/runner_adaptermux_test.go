@@ -526,7 +526,7 @@ func (fixture *executeFixture) commandsRun(t *testing.T) []string {
 func TestAdapterMuxV2ExecuteDrivesGuardedClients(t *testing.T) {
 	t.Parallel()
 
-	fixture, err := newExecuteFixture(t, []string{"ENH-PX01", "ENH-AD06", "ENH-AD01", "ENH-AD05"}, nil)
+	fixture, err := newExecuteFixture(t, []string{"ENH-PX01", "ENH-AD06", "ENH-AD01", "ENH-PX09"}, nil)
 	if err != nil {
 		t.Fatalf("fixture: %v", err)
 	}
@@ -562,10 +562,10 @@ func TestAdapterMuxV2ExecuteDrivesGuardedClients(t *testing.T) {
 		t.Fatalf("ENH-AD01 drove a client %q", got)
 	}
 
-	reserved := byID["ENH-AD05"]
+	reserved := byID["ENH-PX09"]
 	if reserved.Status != actualStatusReserved || reserved.Outcome != caseOutcomePlanned ||
-		reserved.PlannedReason != CategoryPL03.Reason || len(reserved.Commands) != 0 {
-		t.Fatalf("ENH-AD05 verdict = %+v", reserved)
+		reserved.PlannedReason != CategoryPL02.Reason || len(reserved.Commands) != 0 {
+		t.Fatalf("ENH-PX09 verdict = %+v", reserved)
 	}
 
 	// Only allowlisted requests reached the fake ENH listener and ebusd.
@@ -588,7 +588,7 @@ func TestAdapterMuxV2ExecuteDrivesGuardedClients(t *testing.T) {
 			t.Fatalf("commands %q miss %q", commands, want)
 		}
 	}
-	if strings.Contains(commands, "AD05") {
+	if strings.Contains(commands, "PX09") {
 		t.Fatalf("a reserved cell ran a command: %q", commands)
 	}
 	if _, err := os.Stat(filepath.Join(fixture.output, "ENH-PX01", "logs", "client.json")); err != nil {

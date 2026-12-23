@@ -25,19 +25,18 @@ Case IDs are `<TRANSPORT>-<INVARIANT>`. Transports in axis-1 order are `ENS`,
 `ENH`, `UDP`, `TCP`, `UARTENS`, `UARTENH` and `UARTRAW`. Each transport has
 AD01–AD10, AD12, PX01–PX12 and CX01. The compatibility cells come last:
 `ENS-DS01`, `ENH-DS01`, `UDP-DS01`, `TCP-DS01` and `EBUSD-ES01`.
-`matrix_inventory_version` is `2`. Adding, removing or renaming a cell, or
+`matrix_inventory_version` is `3`. Adding, removing or renaming a cell, or
 changing a cell's assertion, category or workload, bumps it.
 
 Reserved cells are written without executing any command. When a cell matches
 more than one category, the first matching row below wins:
 
-| Category | Outcome | Reason | Cells |
-|---|---|---|---|
-| BI-02 | `blocked-infra` (`infra_reason`) | `uart_direct_hardware_absent` | every `UART*` cell |
-| PL-01 | `planned` (`planned_reason`) | `mux_southbound_plain_not_implemented` | every `UDP-*`, `TCP-*` grid cell |
-| PL-02 | `planned` | `mux_local_responder_not_implemented` | `*-PX09`, `*-PX10`, `*-PX11` |
-| PL-03 | `planned` | `mux_raw_symbol_forwarding_not_implemented` | `ENS`/`ENH` × AD05, AD08, AD12 |
-| PL-04 | `planned` | `fifo_order_superseded_by_address_priority` | `ENS`/`ENH` × PX05–PX08 |
+| Category | Outcome | Reason | Cells | Count |
+|---|---|---|---|---|
+| BI-02 | `blocked-infra` (`infra_reason`) | `uart_direct_hardware_absent` | every `UART*` cell | 72 |
+| PL-01 | `planned` (`planned_reason`) | `mux_southbound_plain_not_implemented` | every `UDP-*`, `TCP-*` grid cell | 48 |
+| PL-02 | `planned` | `mux_local_responder_not_implemented` | `ENS`/`ENH` × PX09–PX11 | 6 |
+| PL-04 | `planned` | `fifo_order_superseded_by_address_priority` | `ENS`/`ENH` × PX05–PX08 | 8 |
 
 PL-04 holds the cells that assert FIFO registration order between external
 contenders: address priority replaced FIFO order
@@ -47,9 +46,8 @@ category RS (`cell_awaiting_respecification`, not accepted by the gate) stays
 defined for a future re-specification, and no cell carries it.
 
 The expected-failure inventory is fixed: XF-01 on `TCP-CX01` only, and no
-option changes it. The 33 executable cells are `ENS`/`ENH` × AD01, AD02, AD03,
-AD04, AD06, AD07, AD09, AD10, PX01–PX04, PX12, CX01, plus the five
-compatibility cells.
+option changes it. The 39 executable cells are `ENS`/`ENH` × AD01–AD10, AD12,
+PX01–PX04, PX12, CX01, plus the five compatibility cells.
 
 ## Flags
 
@@ -69,7 +67,7 @@ compatibility cells.
 | `--start-ebusd`, `--stop-ebusd` | shell commands that start and stop ebusd, for the cells that use it |
 | `--smoke-command` | shell command that judges the cell |
 | `--external-client ebusd\|vrc-explorer` | CX01 external client (default `ebusd`) |
-| `--mux-enh-addr host:port` | mux ENH listener for the synthetic contender (PX cells) |
+| `--mux-enh-addr host:port` | mux ENH listener for the synthetic clients (PX cells, AD08, AD12) |
 | `--ebusd-command-addr host:port` | ebusd command port for the ebusd workload and the guarded relay |
 | `--vrc-explorer-command <path>` | VRC Explorer executable for CX01 with `--external-client vrc-explorer` |
 | `--workload-initiator-addr <hex>` | initiator address of the harness clients |
@@ -130,7 +128,31 @@ variables, plus `MATRIX_SOUTHBOUND_TRANSPORT`, `MATRIX_INVARIANT`,
 smoke command uses them to run the check for that invariant.
 
 - AD cells and compatibility cells pass when the smoke command exits 0.
+- AD05 listens only. The runner sends ebusd `grab` and `grab result all` after
+  the smoke command's baseline reading and `grab result all` again when the
+  smoke command has ended; both act on ebusd's record of what it received and
+  send nothing to the bus. The counts of the broadcast entries
+  (`QQfePBSB… = count`) must have risen. The smoke command observes its whole
+  window and requires broadcast frames (target `0xfe`) from another source on
+  the passive path. A quiet bus fails the cell, so set
+  `MATRIX_SMOKE_WINDOW_SEC` long enough for periodic broadcasts. A broadcast
+  that ebusd itself transmits inside the window is not told apart.
 - AD06 also runs the ebusd workload: `state`, `scan ZZ`, and `hex ZZ070400`.
+- AD08 runs two synthetic ENH clients on the mux ENH listener, one with
+  `--workload-initiator-addr` and one with the replacement initiator below. In
+  each of three rounds both bid at once and send one 07 04 identification
+  telegram. Every SEND must be answered by the symbol that client sent. The
+  smoke command requires identification frames from two external initiators,
+  so neither of the two may be the gateway's own source.
+- AD12 runs one synthetic ENH client that sends four B524 register reads
+  (`02 00 00 00 RR RR`) to the workload target: register `0x00A9`, register
+  `0x00AA`, and one register each, chosen from the two addresses, whose request
+  CRC is `0xA9` or `0xAA`. Each reserved byte goes out as its two wire symbols
+  (`A9 00`, `A9 01`), each symbol must be echoed, and each response must decode
+  with a matching CRC. The workload target must answer B524 register reads; a
+  NACK or no answer fails the cell. The smoke command requires B524 frames from
+  an external initiator on the passive path and no escape-pair verification
+  failure.
 - AD07 runs the same ebusd workload while the gateway runs its own
   transactions, so both sessions bid at the same SYN boundaries.
 - AD04 and AD09 are operator adapter actions. The runner names the case and
@@ -227,7 +249,7 @@ Export these before the run; the runner passes them on:
 | 0 | pass |
 | 1 | fail |
 | 2 | usage error: missing or invalid context |
-| 3 | refused: a cell this command cannot judge |
+| 3 | refused: a cell this command cannot judge, or a case of another matrix inventory version |
 | 4 | signal missing: the gateway does not publish a series the check requires |
 
 A measure whose series the gateway does not publish is recorded as not
@@ -274,6 +296,8 @@ targets, initiator targets, and every other request are refused.
   writing the first byte. A single refused request means nothing is sent.
 - The ebusd workload accepts only `state`, `info`, `scan ZZ` and
   `hex [-s QQ] ZZPBSBNN…`.
+- The listen-only ebusd client of AD05 accepts only `grab` and
+  `grab result all`. The workload guard and the relay do not admit them.
 - The VRC Explorer runs only as `scan --transport tcp --preset recommended`
   against a local relay. The relay checks each command line. A refused line is
   answered `ERR` locally and never reaches ebusd, and any refusal fails the

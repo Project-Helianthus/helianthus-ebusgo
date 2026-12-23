@@ -32,7 +32,8 @@ SPEC.loader.exec_module(SMOKE)
 
 DATA = json.loads(RECORDED.read_text(encoding="utf-8"))
 
-GRID_INVARIANTS = ("AD01", "AD02", "AD03", "AD06", "AD10", "PX01", "PX02", "PX03", "PX04", "PX12", "CX01")
+RAW_SYMBOL_INVARIANTS = ("AD05", "AD08", "AD12")
+GRID_INVARIANTS = ("AD01", "AD02", "AD03", "AD05", "AD06", "AD08", "AD10", "AD12", "PX01", "PX02", "PX03", "PX04", "PX12", "CX01")
 # Invariants whose checks read AdapterMux series beyond the common surfaces.
 ADAPTER_ACTION_INVARIANTS = ("AD04", "AD09")
 PRIORITY_INVARIANTS = ("AD07",)
@@ -55,6 +56,15 @@ STAY_COUNTERS = {
     "PX04": ("ebus_adaptermux_transaction_endings_total", {"reason": "active_read_timeout"}),
     "PX12": ("ebus_adaptermux_foreign_initiator_releases_total", {}),
     "CX01": ("ebus_adaptermux_escape_pair_verify_failures_total", {"step": "suffix"}),
+    "AD12": ("ebus_adaptermux_escape_pair_verify_failures_total", {"step": "suffix"}),
+}
+
+# The passive frames AD08 and AD12 need beyond the shared recorded flow.
+CLIENT_FRAMES = {
+    "AD08": {"scope": "passive", "source": "0xf1", "target": "0x15", "family": "0704",
+             "frame_type": "initiator_target", "count": 3},
+    "AD12": {"scope": "passive", "source": "0xf7", "target": "0x15", "family": "B524",
+             "frame_type": "initiator_target", "count": 4},
 }
 
 
@@ -274,7 +284,8 @@ class SmokeTestCase(unittest.TestCase):
         identifier = case_id(invariant, southbound)
         case_dir = self.output_dir / identifier
         (case_dir / "configs").mkdir(parents=True, exist_ok=True)
-        workload = {"case_id": identifier, "allowlisted_request_types": list(SMOKE.READ_ONLY_REQUEST_TYPES)}
+        workload = {"case_id": identifier, "matrix_inventory_version": SMOKE.INVENTORY_VERSION,
+                    "allowlisted_request_types": list(SMOKE.READ_ONLY_REQUEST_TYPES)}
         (case_dir / "configs" / "workload.json").write_text(json.dumps(workload), encoding="utf-8")
         environ = {
             "MATRIX_CASE_ID": identifier, "MATRIX_INVARIANT": invariant,
@@ -307,8 +318,11 @@ class SmokeTestCase(unittest.TestCase):
         evidence = json.loads(evidence_path.read_text(encoding="utf-8")) if evidence_path.exists() else None
         return status, evidence
 
-    def phases(self, composition, southbound):
-        return Phase("baseline", composition, southbound), Phase("flow", composition, southbound)
+    def phases(self, composition, southbound, invariant=""):
+        flow = Phase("flow", composition, southbound)
+        if invariant in CLIENT_FRAMES:
+            flow.frames.append(dict(CLIENT_FRAMES[invariant]))
+        return Phase("baseline", composition, southbound), flow
 
     def action_phases(self, southbound):
         """AD04/AD09: before the action, at the discontinuity, after the resumption."""
@@ -358,7 +372,7 @@ class ExecutableInvariantTests(SmokeTestCase):
     def check_pass(self, invariant, composition, southbound):
         if invariant == "AD10":
             self.prepare_pairs(southbound)
-        self.stub.load(self.phases(composition, southbound))
+        self.stub.load(self.phases(composition, southbound, invariant))
         status, evidence = self.run_smoke(self.environ(invariant, composition, southbound))
         self.assertEqual(status, SMOKE.EXIT_PASS, evidence and evidence["reasons"])
         self.assertEqual(evidence["result"], "pass")
@@ -402,7 +416,7 @@ class ExecutableInvariantTests(SmokeTestCase):
             with self.subTest(case=case_id(invariant, southbound)):
                 if invariant == "AD10":
                     self.prepare_pairs(southbound)
-                self.stub.load(self.phases(composition, southbound))
+                self.stub.load(self.phases(composition, southbound, invariant))
                 environ = self.environ(invariant, composition, southbound, **self.STEPPED_WINDOW)
                 status, evidence = self.run_smoke(environ, clock=SteppedClock(0.1))
                 self.assertEqual(status, SMOKE.EXIT_PASS, evidence["reasons"])
@@ -543,7 +557,8 @@ class WriteGuardAndTransportTests(SmokeTestCase):
         self.stub.load(self.phases("mux", "enh"))
         environ = self.environ("CX01", "mux", "enh")
         workload = pathlib.Path(environ["MATRIX_CONFIG_DIR"]) / "workload.json"
-        workload.write_text(json.dumps({"allowlisted_request_types": list(SMOKE.READ_ONLY_REQUEST_TYPES)
+        workload.write_text(json.dumps({"matrix_inventory_version": SMOKE.INVENTORY_VERSION,
+                                        "allowlisted_request_types": list(SMOKE.READ_ONLY_REQUEST_TYPES)
                                         + ["b524-write"]}), encoding="utf-8")
         status, evidence = self.run_smoke(environ)
         self.assertEqual(status, SMOKE.EXIT_FAIL)
@@ -641,12 +656,98 @@ class RefusalTests(SmokeTestCase):
         self.assertEqual(self.stub.requests, [])
 
     def test_command_line_exit_status_of_a_refusal(self):
-        environ = self.environ("AD12", "mux", "enh")
+        environ = self.environ("PX09", "mux", "enh")
         environ["PYTHONDONTWRITEBYTECODE"] = "1"
         result = subprocess.run([sys.executable, str(SCRIPT)], env=environ, capture_output=True,
                                 text=True, timeout=60, check=False)
         self.assertEqual(result.returncode, SMOKE.EXIT_REFUSED)
         self.assertIn("refused", result.stdout)
+
+
+class ClientCellTests(SmokeTestCase):
+    """The gateway's side of AD05, AD08 and AD12: each passes with the frames
+    of its cell and fails without them."""
+
+    def judge(self, invariant, southbound, flow_edit=None):
+        baseline, flow = self.phases("mux", southbound, invariant)
+        if flow_edit is not None:
+            flow_edit(flow)
+        self.stub.load([baseline, flow])
+        return self.run_smoke(self.environ(invariant, "mux", southbound))
+
+    def assert_passes_then_fails(self, invariant, flow_edit, measure):
+        for southbound in ("ens", "enh"):
+            with self.subTest(case=case_id(invariant, southbound)):
+                status, evidence = self.judge(invariant, southbound)
+                self.assertEqual(status, SMOKE.EXIT_PASS, evidence["reasons"])
+                status, evidence = self.judge(invariant, southbound, flow_edit)
+                self.assertEqual(status, SMOKE.EXIT_FAIL)
+                self.assertEqual(len(evidence["reasons"]), 1, evidence["reasons"])
+                self.assertIn(measure, self.reasons(evidence))
+
+    def test_ad05_needs_broadcast_frames_on_the_passive_path(self):
+        def quiet(flow):
+            for frame in flow.frames:
+                if frame["target"] == "0xfe":
+                    frame["count"] = 50
+
+        self.assert_passes_then_fails("AD05", quiet, "passive_broadcast_frames")
+
+    def test_ad05_does_not_count_the_gateway_source_as_broadcast_traffic(self):
+        def own_broadcast(flow):
+            for frame in flow.frames:
+                if frame["target"] == "0xfe":
+                    frame["source"] = "0x71"
+
+        status, evidence = self.judge("AD05", "enh", own_broadcast)
+        self.assertEqual(status, SMOKE.EXIT_FAIL)
+        self.assertIn("passive_broadcast_frames", self.reasons(evidence))
+
+    def test_ad05_observes_the_whole_window(self):
+        baseline, flow = self.phases("mux", "enh", "AD05")
+        self.stub.load([baseline, flow])
+        environ = self.environ("AD05", "mux", "enh")
+        status, evidence = self.run_smoke(environ)
+        self.assertEqual(status, SMOKE.EXIT_PASS, evidence["reasons"])
+        self.assertGreater(evidence["window"]["samples"], 3)
+
+    def test_ad08_needs_identification_from_two_external_initiators(self):
+        def one_client(flow):
+            flow.frames = [frame for frame in flow.frames if frame["source"] != "0xf1"]
+
+        self.assert_passes_then_fails("AD08", one_client, "external_identification_initiators")
+
+    def test_ad12_needs_external_register_reads_on_the_passive_path(self):
+        def no_reads(flow):
+            flow.frames = [frame for frame in flow.frames
+                           if not (frame["source"] == "0xf7" and frame["family"] == "B524")]
+
+        self.assert_passes_then_fails("AD12", no_reads, "external_register_read_frames")
+
+    def test_ad12_escape_pair_failure_fails(self):
+        for step in ("lead", "suffix"):
+            def corrupted(flow, step=step):
+                flow.bump("ebus_adaptermux_escape_pair_verify_failures_total", {"step": step}, 1)
+
+            with self.subTest(step=step):
+                self.assert_passes_then_fails("AD12", corrupted, "mux_escape_pair_verify_failures")
+
+
+class InventoryVersionTests(SmokeTestCase):
+    def test_a_case_of_another_inventory_version_is_refused_before_any_read(self):
+        for invariant in RAW_SYMBOL_INVARIANTS + ("AD01",):
+            for version in ("2", None):
+                with self.subTest(invariant=invariant, version=version):
+                    environ = self.environ(invariant, "mux", "enh")
+                    workload = {"allowlisted_request_types": list(SMOKE.READ_ONLY_REQUEST_TYPES)}
+                    if version is not None:
+                        workload["matrix_inventory_version"] = version
+                    path = pathlib.Path(environ["MATRIX_CONFIG_DIR"]) / "workload.json"
+                    path.write_text(json.dumps(workload), encoding="utf-8")
+                    status, evidence = self.run_smoke(environ)
+                    self.assertEqual(status, SMOKE.EXIT_REFUSED)
+                    self.assertIn("matrix inventory version", self.reasons(evidence))
+        self.assertEqual(self.stub.requests, [])
 
 
 class AdapterActionTests(SmokeTestCase):

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Execute the `adaptermux-v2` cells AD05 (ebusd receives broadcasts), AD08 (each
+  client sees only its own echoes) and AD12 (0xA9 and 0xAA pass as the two wire
+  symbols) on the ENS and ENH rows. The category PL-03 is removed, the matrix
+  inventory version is 3, and the smoke command refuses a case of another
+  version.
+
 - Run the check behind each `adaptermux-v2` matrix cell from this repository:
   `scripts/adaptermux_v2_smoke.py` judges a cell against a running gateway, and
   `scripts/adaptermux_v2_addon_*.sh` verify the add-on target. The heating

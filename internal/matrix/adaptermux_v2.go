@@ -17,7 +17,9 @@ const (
 	// or renamed, or a cell's assertion, category or workload changes.
 	// Version 2: AD04, AD07 and AD09 carry written procedures and the
 	// FIFO-order cells PX05–PX08 moved to PL-04.
-	AdapterMuxV2InventoryVersion = "2"
+	// Version 3: AD05, AD08 and AD12 are executed, with workloads and pass
+	// criteria; the category that reserved them is gone.
+	AdapterMuxV2InventoryVersion = "3"
 )
 
 const (
@@ -77,7 +79,6 @@ var (
 	CategoryBI02 = ReservedCategory{ID: "BI-02", Outcome: caseOutcomeBlocked, Reason: "uart_direct_hardware_absent", GateAccepts: true}
 	CategoryPL01 = ReservedCategory{ID: "PL-01", Outcome: caseOutcomePlanned, Reason: "mux_southbound_plain_not_implemented", GateAccepts: true}
 	CategoryPL02 = ReservedCategory{ID: "PL-02", Outcome: caseOutcomePlanned, Reason: "mux_local_responder_not_implemented", GateAccepts: true}
-	CategoryPL03 = ReservedCategory{ID: "PL-03", Outcome: caseOutcomePlanned, Reason: "mux_raw_symbol_forwarding_not_implemented", GateAccepts: true}
 	// CategoryPL04 holds the cells that assert FIFO registration order
 	// between external contenders. Address priority replaced FIFO order
 	// (docs/architecture/adapter-arbitration-decision.md of
@@ -149,8 +150,6 @@ type InvariantSpec struct {
 	PassCriterion string    `json:"pass_criterion"`
 	// localResponder marks PX09–PX11 (PL-02).
 	localResponder bool
-	// rawForwarding marks the cells that wait for raw-symbol forwarding (PL-03).
-	rawForwarding bool
 	// fifoOrderSuperseded marks the FIFO-order cells PX05–PX08 (PL-04).
 	fifoOrderSuperseded bool
 	// respec marks the cells awaiting re-specification (none today).
@@ -161,6 +160,13 @@ const (
 	smokeCriterion        = "the smoke command exits 0 with MATRIX_INVARIANT set to this invariant"
 	externalWorkloadEbusd = "guarded ebusd command workload: state, identification scan of the workload target, 07 04 identification as a hex telegram"
 	syntheticWorkload     = "guarded synthetic ENH contender: INIT, then identification telegrams (07 04) to the workload target, each through START/SEND with per-symbol echo verification"
+
+	broadcastListenWorkload = "ebusd listens through the mux and nothing is sent to the bus: the runner turns on ebusd's grab and reads \"grab result all\" " +
+		"after the smoke command's baseline reading and again when the smoke command has ended"
+	echoPairWorkload = "two guarded synthetic ENH clients with different initiators on the mux ENH listener: in each of three rounds both bid at the same time " +
+		"and send an identification telegram (07 04) to the workload target through START/SEND with per-symbol echo verification"
+	escapedReadWorkloadText = "guarded synthetic ENH client: register reads (B5 24) to the workload target whose data or request CRC carries a logical 0xA9 or 0xAA, " +
+		"each sent through START/SEND as the two wire symbols with per-symbol echo verification"
 
 	adapterActionCriterion = smokeCriterion + "; every consumer session observes the discontinuity, the mux reconnects once, " +
 		"gateway transactions and passive reconstruction resume within the cell window, and no out-of-step hold is raised"
@@ -186,8 +192,11 @@ var adapterMuxInvariants = []InvariantSpec{
 		Assertion:     "RESETTED propagates to all consumers",
 		Workload:      "operator adapter action: the runner names the case, then the operator resets the adapter" + adapterActionConsumers,
 		PassCriterion: adapterActionCriterion},
-	{ID: "AD05", Family: FamilyAD, Class: CellClassPassive, Northbound: NorthboundEbusd, rawForwarding: true,
-		Assertion: "ebusd connects, receives broadcasts"},
+	{ID: "AD05", Family: FamilyAD, Class: CellClassPassive, Northbound: NorthboundEbusd,
+		Assertion: "ebusd connects, receives broadcasts",
+		Workload:  broadcastListenWorkload,
+		PassCriterion: smokeCriterion + "; the passive path saw broadcast frames in the case window, and ebusd's count of " +
+			"broadcast telegrams rose in the same window"},
 	{ID: "AD06", Family: FamilyAD, Class: CellClassQuery, Northbound: NorthboundEbusd,
 		Assertion:     "ebusd sends START/SEND successfully",
 		Workload:      externalWorkloadEbusd,
@@ -200,8 +209,11 @@ var adapterMuxInvariants = []InvariantSpec{
 			"(lowest initiator low nibble, then the lowest high nibble, then the lowest session identity; equal priority keeps the first bid), " +
 			"the losing bid is kept and completes at a later boundary, neither session is starved over the cell window, " +
 			"and every guarded ebusd command answers without ERR"},
-	{ID: "AD08", Family: FamilyAD, Class: CellClassQuery, Northbound: NorthboundEbusd, rawForwarding: true,
-		Assertion: "Per-session echo suppression"},
+	{ID: "AD08", Family: FamilyAD, Class: CellClassQuery, Northbound: NorthboundSyntheticENH,
+		Assertion: "Per-session echo suppression",
+		Workload:  echoPairWorkload,
+		PassCriterion: smokeCriterion + "; every telegram of both clients completes with verified echoes, and no client receives " +
+			"an echo of the other as the answer to its own SEND"},
 	{ID: "AD09", Family: FamilyAD, Class: CellClassAdapterAction, Northbound: NorthboundNone,
 		Assertion: "Adapter disconnect triggers reconnection recovery",
 		Workload: "operator adapter action: the runner names the case, then the operator disconnects the adapter's host link and reconnects it" +
@@ -211,8 +223,11 @@ var adapterMuxInvariants = []InvariantSpec{
 		Assertion:     "Migration preserves semantics",
 		Workload:      "AD01 workload on the mux, compared with the replaced compositions named in MATRIX_AD10_PAIRED_CASES of the same output directory",
 		PassCriterion: smokeCriterion + "; values, presence, types, units, lineage and MCP/GraphQL parity are equivalent per pair"},
-	{ID: "AD12", Family: FamilyAD, Class: CellClassQuery, Northbound: NorthboundNone, rawForwarding: true,
-		Assertion: "No 0xA9/0xAA escape corruption"},
+	{ID: "AD12", Family: FamilyAD, Class: CellClassQuery, Northbound: NorthboundSyntheticENH,
+		Assertion: "No 0xA9/0xAA escape corruption",
+		Workload:  escapedReadWorkloadText,
+		PassCriterion: smokeCriterion + "; every read completes, each wire symbol of an escape pair is echoed as it was sent, " +
+			"and every response decodes with a matching CRC"},
 	{ID: "PX01", Family: FamilyPX, Class: CellClassQuery, Northbound: NorthboundSyntheticENH,
 		Assertion:     "stale STARTED absorb succeeds when matching result arrives in absorb window",
 		Workload:      syntheticWorkload,
@@ -297,7 +312,7 @@ func (cell AdapterMuxCell) Executable() bool {
 }
 
 // reservedCategoryFor applies the category precedence BI-02, PL-01, PL-02,
-// PL-03, PL-04, then re-specification.
+// PL-04, then re-specification.
 func reservedCategoryFor(row adapterMuxRow, spec InvariantSpec) *ReservedCategory {
 	var category ReservedCategory
 	switch {
@@ -307,8 +322,6 @@ func reservedCategoryFor(row adapterMuxRow, spec InvariantSpec) *ReservedCategor
 		category = CategoryPL01
 	case spec.localResponder:
 		category = CategoryPL02
-	case spec.rawForwarding:
-		category = CategoryPL03
 	case spec.fifoOrderSuperseded:
 		category = CategoryPL04
 	case spec.respec:

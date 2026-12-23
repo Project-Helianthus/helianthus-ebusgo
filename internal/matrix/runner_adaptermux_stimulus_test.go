@@ -815,7 +815,7 @@ func TestEveryExecutablePXCellHasItsOwnStimulus(t *testing.T) {
 	seen := map[string]string{}
 	for _, testCase := range GenerateAdapterMuxV2Cases("") {
 		cell := testCase.AdapterMux
-		if !cell.Executable() || cell.NorthboundClient != NorthboundSyntheticENH {
+		if !cell.Executable() || cell.NorthboundClient != NorthboundSyntheticENH || cell.Family != FamilyPX {
 			continue
 		}
 		stimulus := contenderStimuli[cell.Invariant]
