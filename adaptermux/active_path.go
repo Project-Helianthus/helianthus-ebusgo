@@ -289,12 +289,18 @@ func (t *activeTransport) StartArbitration(initiator byte) error {
 	}
 }
 
-// RequestInfo returns cached INFO data for the given ID.
-// Delegates to the mux-level cache (populated at connect time) instead
-// of querying the upstream transport, avoiding readMu contention with
-// the readLoop.
+// RequestInfo returns INFO data for the given ID from the mux-level cache
+// instead of querying the upstream transport, avoiding readMu contention with
+// the readLoop. A field an adapter reset cleared is read from the adapter
+// first; a reset during that read returns an error wrapping ErrAdapterReset.
 func (t *activeTransport) RequestInfo(id transport.AdapterInfoID) ([]byte, error) {
-	return t.mux.CachedInfo(id)
+	var result []byte
+	if err := t.mux.readInfo(id, nil, func(data []byte) {
+		result = append([]byte{}, data...)
+	}); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // ArbitrationSendsSource reports whether the upstream adapter's START
