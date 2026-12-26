@@ -259,7 +259,16 @@ func (m *Mux) onStreamStarted(ev muxEvent) {
 	applied.kind = muxEventStartedApplied
 	applied.bidderFailed = bidderFailed
 	applied.epochChanged = startedEpoch != m.arb.lifecycleEpoch.Load()
-	m.applyWinnerByte(decideMuxTransition(state, applied), ev.data, startedLosers)
+	decision := decideMuxTransition(state, applied)
+	if decision.deliver == muxDeliverOthersNotLosers && m.arbitrationSendsSource() {
+		m.stateMu.Lock()
+		owner, source, owned := m.arb.owner()
+		m.stateMu.Unlock()
+		if owned && owner == decision.except && source == ev.data {
+			m.observeResponderInitiator(ev.data)
+		}
+	}
+	m.applyWinnerByte(decision, ev.data, startedLosers)
 }
 
 // onStreamFailed handles a FAILED item.

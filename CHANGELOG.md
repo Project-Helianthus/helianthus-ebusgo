@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Execute the ENS and ENH local target cells PX09–PX11 in adaptermux-v2
+  inventory version 4. Record the synthetic identification response time
+  and require both explicit late rejection and a rising late counter.
+  PX01 and PX02 wait for the test initiator's adapter handoff count to rise.
+
 - Execute the `adaptermux-v2` cells AD05 (ebusd receives broadcasts), AD08 (each
   client sees only its own echoes) and AD12 (0xA9 and 0xAA pass as the two wire
   symbols) on the ENS and ENH rows. The category PL-03 is removed, the matrix

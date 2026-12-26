@@ -19,6 +19,20 @@ func (m *Mux) observeResponderSymbol(symbol byte, physical, logicalWireSYN bool)
 	}
 }
 
+// A matched STARTED consumes the winning source on the adapter. Seed
+// request parsing, leaving destination, body and response pacing to RECEIVED.
+func (m *Mux) observeResponderInitiator(source byte) {
+	r := m.responder
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.phase == phIdle && !r.reg.empty() {
+		r.startRequestLocked(source)
+	}
+}
+
 func (r *responder) busyLocked() bool {
 	return r.phase != phIdle || r.slot != nil || r.window || r.foreignAckWatch || r.crcSeen || r.escPending
 }

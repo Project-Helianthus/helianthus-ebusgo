@@ -113,7 +113,7 @@ func TestCommandOptions(t *testing.T) {
 	flags.VisitAll(func(f *flag.Flag) { got = append(got, f.Name) })
 	want := []string{
 		"candidate", "case-timeout", "cases", "ebusd-command-addr", "execute", "external-client",
-		"hardware-setup", "mux-enh-addr", "output-dir", "session-id", "settle-delay", "smoke-command",
+		"hardware-setup", "local-target-addr", "mux-enh-addr", "output-dir", "session-id", "settle-delay", "smoke-command",
 		"start-ebusd", "start-gateway", "stop-ebusd", "stop-gateway", "target", "transports",
 		"vrc-explorer-command", "workload-initiator-addr", "workload-target-addr",
 	}
@@ -157,7 +157,7 @@ func TestParseOptionsFillsEveryRunnerOption(t *testing.T) {
 		"SessionID": "value-of-session-id", "Candidate": "value-of-candidate",
 		"HardwareSetup": "value-of-hardware-setup", "ExternalClient": "value-of-external-client",
 		"MuxENHAddr": "value-of-mux-enh-addr", "EbusdCommandAddr": "value-of-ebusd-command-addr",
-		"ExplorerCommand":   "value-of-vrc-explorer-command",
+		"ExplorerCommand": "value-of-vrc-explorer-command", "LocalTarget": "value-of-local-target-addr",
 		"WorkloadInitiator": "value-of-workload-initiator-addr", "WorkloadTarget": "value-of-workload-target-addr",
 	}
 	for index := 0; index < got.NumField(); index++ {

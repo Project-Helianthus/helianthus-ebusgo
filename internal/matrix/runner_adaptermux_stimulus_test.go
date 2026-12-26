@@ -1,10 +1,13 @@
 package matrix
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,23 +21,9 @@ import (
 )
 
 // fakeMuxPeer models the mux ENH listener as an external session sees it.
-// It answers INFO in order after the START before it. A bid whose START is
-// followed by INFO is fenced: after the INFO answer the peer delivers the
-// selecting SYN, before the bid is written to the adapter, as the mux
-// delivers a SYN before its grant step. The bid is forwarded fakeForwardLag
-// after the contender has read that SYN, and only then do idle SYNs follow,
-// every fakeIdleTick, until the contender replaces or abandons the bid. A
-// fenced bid's result is held until the contender acts on it, so a
-// contender that waits for its proof always acts on a forwarded bid,
-// however long it takes to read. A bid without INFO is shown in flight at fakeInFlightArm, forwarded
-// fakeForwardLag later and answered at fakeLateAfter. The late STARTED of a
-// replaced bid is absorbed unless deliverStaleResult. Closing an in-flight
-// bid arms the absorb barrier, which the peer clears after fakeAbsorbBudget
-// as the mux does once it absorbs the cancelled bid's result; with
-// skipAbsorb the next bid is granted at once with that result. A SEND is
-// refused while another connection owns the bus unless forwardDuringActive.
-// The first completed command stops mid-response when stopMidResponse is
-// set.
+// A START is handed off after the selecting SYN, and the handoff counter
+// rises before the adapter resolves the bid. Until that result the bid
+// can be replaced or abandoned.
 type fakeMuxPeer struct {
 	response []byte
 	// deliverStaleResult hands the contender the replaced bid's STARTED.
@@ -67,12 +56,8 @@ type fakeMuxPeer struct {
 	stopMidResponse bool
 	// noClosingSyn never closes an open command with SYN.
 	noClosingSyn bool
-	// synBeforeFence delivers a SYN right after a START, before the INFO
-	// answer, as a SYN the mux handled before it queued the bid.
-	synBeforeFence bool
-	// infoErrorHost answers INFO with ERROR_HOST, as a mux without a cached
-	// adapter answer does.
-	infoErrorHost bool
+	// synBeforeSelection sends a SYN whose snapshot did not include this bid.
+	synBeforeSelection bool
 	// staleFailedWithGrant sends the replacement grant and a FAILED naming
 	// the replaced initiator in one write, so they arrive in one read.
 	staleFailedWithGrant bool
@@ -81,6 +66,7 @@ type fakeMuxPeer struct {
 	busChatter bool
 
 	mu                     sync.Mutex
+	handoffs               map[byte]uint64
 	telegrams              [][]byte
 	starts                 int
 	startedSent            int
@@ -122,15 +108,10 @@ type fakeBid struct {
 	replacement    byte
 	conn           net.Conn
 	generation     int
-	queuedAt       time.Time
 	replaced       bool
 	signalled      bool
 	forwarded      bool
 	prompt         bool
-	// forwardable is false for a bid the peer never forwards.
-	forwardable bool
-	// fenced is set when INFO followed the START while the bid was queued.
-	fenced bool
 }
 
 const (
@@ -153,10 +134,6 @@ const (
 	fakeStaleAfterWorkload = time.Second
 	fakeMuxGrantDelay      = 10 * time.Millisecond
 	fakeMuxIdleSyn         = 300 * time.Millisecond
-
-	// fakeIdleTick is the interval of the idle SYNs that follow a forwarded
-	// fenced bid.
-	fakeIdleTick = 5 * time.Millisecond
 )
 
 // inFlight is true once the bid has been written to the adapter.
@@ -298,34 +275,24 @@ func (peer *fakeMuxPeer) serve(conn net.Conn) {
 	}
 	// write is called with stateMu held, so frames keep their order; a
 	// writer goroutine drains the queue so the peer never blocks on the
-	// synchronous pipe while the session is writing too. The pipe returns
-	// from a write once the contender has read the frame, and then runs the
-	// frame's read callback.
-	type outFrame struct {
-		data []byte
-		read func()
-	}
-	out := make(chan outFrame, 4096)
+	// synchronous pipe while the session is writing too.
+	out := make(chan []byte, 4096)
 	go func() {
 		for {
 			select {
 			case <-done:
 				return
 			case frame := <-out:
-				if _, err := conn.Write(frame.data); err != nil {
+				if _, err := conn.Write(frame); err != nil {
 					return
-				}
-				if frame.read != nil {
-					frame.read()
 				}
 			}
 		}
 	}()
-	writeThen := func(command transport.ENHCommand, data byte, read func()) {
+	write := func(command transport.ENHCommand, data byte) {
 		frame := transport.EncodeENH(command, data)
-		out <- outFrame{data: frame[:], read: read}
+		out <- frame[:]
 	}
-	write := func(command transport.ENHCommand, data byte) { writeThen(command, data, nil) }
 	// releaseBus clears this connection's ownership. Caller holds stateMu.
 	releaseBus := func() {
 		peer.mu.Lock()
@@ -380,63 +347,17 @@ func (peer *fakeMuxPeer) serve(conn net.Conn) {
 		}
 		peer.mu.Lock()
 		bid := peer.inFlight
-		if bid == nil || bid.generation != gen || bid.conn != conn || bid.forwarded || bid.fenced {
+		if bid == nil || bid.generation != gen || bid.conn != conn || bid.forwarded {
 			peer.mu.Unlock()
 			return
 		}
 		bid.forwarded = true
+		if peer.handoffs == nil {
+			peer.handoffs = make(map[byte]uint64)
+		}
+		peer.handoffs[bid.initiator]++
 		peer.mu.Unlock()
 		write(transport.ENHResReceived, protocol.SymbolSyn)
-	}
-	// idleSyn delivers one idle SYN while the fenced bid of generation gen
-	// is forwarded and the contender has neither replaced nor abandoned it,
-	// and schedules the next.
-	var idleSyn func(gen int)
-	idleSyn = func(gen int) {
-		if !alive.Load() {
-			return
-		}
-		stateMu.Lock()
-		defer stateMu.Unlock()
-		if !alive.Load() {
-			return
-		}
-		peer.mu.Lock()
-		bid := peer.inFlight
-		live := bid != nil && bid.generation == gen && bid.conn == conn && bid.forwarded && !bid.replaced
-		peer.mu.Unlock()
-		if !live {
-			return
-		}
-		write(transport.ENHResReceived, protocol.SymbolSyn)
-		time.AfterFunc(fakeIdleTick, func() { idleSyn(gen) })
-	}
-	// forwardFenced writes the fenced bid to the adapter. Only the symbols
-	// that follow can complete the contender's proof.
-	forwardFenced := func(gen int) {
-		if !alive.Load() {
-			return
-		}
-		stateMu.Lock()
-		peer.mu.Lock()
-		bid := peer.inFlight
-		live := alive.Load() && bid != nil && bid.generation == gen && bid.conn == conn && !bid.replaced
-		if live {
-			bid.forwarded = true
-		}
-		peer.mu.Unlock()
-		stateMu.Unlock()
-		if live {
-			idleSyn(gen)
-		}
-	}
-	// selectFenced runs after the INFO answer of a fenced bid. Caller holds
-	// stateMu. It delivers the selecting SYN; the bid is forwarded
-	// fakeForwardLag after the contender has read it.
-	selectFenced := func(gen int) {
-		writeThen(transport.ENHResReceived, protocol.SymbolSyn, func() {
-			time.AfterFunc(fakeForwardLag, func() { forwardFenced(gen) })
-		})
 	}
 	// signalInFlight delivers the SYN that selects the bid; the bid is
 	// forwarded only after it, as the mux's grant step follows the delivery.
@@ -451,7 +372,7 @@ func (peer *fakeMuxPeer) serve(conn net.Conn) {
 		}
 		peer.mu.Lock()
 		bid := peer.inFlight
-		if bid == nil || bid.generation != gen || bid.conn != conn || bid.signalled || bid.fenced {
+		if bid == nil || bid.generation != gen || bid.conn != conn || bid.signalled {
 			peer.mu.Unlock()
 			return
 		}
@@ -474,11 +395,6 @@ func (peer *fakeMuxPeer) serve(conn net.Conn) {
 		peer.mu.Lock()
 		bid := peer.inFlight
 		if bid == nil || bid.generation != gen || bid.conn != conn {
-			peer.mu.Unlock()
-			return
-		}
-		if bid.fenced && !bid.prompt && !bid.replaced {
-			// Held until the contender replaces or abandons the bid.
 			peer.mu.Unlock()
 			return
 		}
@@ -523,7 +439,7 @@ func (peer *fakeMuxPeer) serve(conn net.Conn) {
 		if withStaleFailed {
 			started := transport.EncodeENH(transport.ENHResStarted, initiator)
 			failed := transport.EncodeENH(transport.ENHResFailed, bid.staleInitiator)
-			out <- outFrame{data: append(started[:], failed[:]...)}
+			out <- append(started[:], failed[:]...)
 			return
 		}
 		write(transport.ENHResStarted, initiator)
@@ -569,25 +485,6 @@ func (peer *fakeMuxPeer) serve(conn net.Conn) {
 			switch message.Command {
 			case transport.ENHReqInit:
 				write(transport.ENHResResetted, message.Data)
-			case transport.ENHReqInfo:
-				if peer.infoErrorHost {
-					write(transport.ENHResErrorHost, 0x00)
-				} else {
-					write(transport.ENHResInfo, 0x02)
-					write(transport.ENHResInfo, 0x01)
-					write(transport.ENHResInfo, 0x02)
-				}
-				// The INFO answer follows the queued START: the bid is fenced.
-				peer.mu.Lock()
-				bid := peer.inFlight
-				fence := bid != nil && bid.conn == conn && bid.forwardable && !bid.prompt && !bid.fenced && !bid.replaced
-				if fence {
-					bid.fenced = true
-				}
-				peer.mu.Unlock()
-				if fence {
-					selectFenced(bid.generation)
-				}
 			case transport.ENHReqStart:
 				initiator := message.Data
 				peer.mu.Lock()
@@ -640,8 +537,8 @@ func (peer *fakeMuxPeer) serve(conn net.Conn) {
 					gen := peer.bidGen
 					prompt := (peer.promptResult || peer.promptFailed) && peer.starts == 1
 					forwardBid := !peer.neverForward || peer.starts != 1
-					peer.inFlight = &fakeBid{initiator: initiator, conn: conn, generation: gen, queuedAt: now, prompt: prompt, forwardable: forwardBid}
-					earlySyn := peer.synBeforeFence
+					peer.inFlight = &fakeBid{initiator: initiator, conn: conn, generation: gen, prompt: prompt}
+					earlySyn := peer.synBeforeSelection
 					peer.mu.Unlock()
 					if earlySyn {
 						write(transport.ENHResReceived, protocol.SymbolSyn)
@@ -990,8 +887,7 @@ func TestContenderStimulusFailsWhenTheMuxDoesNotAnswerAsRequired(t *testing.T) {
 // The mux delivers the SYN that selects a bid before it writes the bid to
 // the adapter, and a SYN it handled before it queued the bid can reach the
 // contender after the START. Neither is the proof: PX01 replaces and PX02
-// abandons the bid only after it was forwarded, with the INFO answered with
-// data or with ERROR_HOST.
+// abandons the bid only after its handoff count rises.
 func TestStimulusActsOnlyAfterTheBidReachedTheAdapter(t *testing.T) {
 	t.Parallel()
 
@@ -1000,8 +896,7 @@ func TestStimulusActsOnlyAfterTheBidReachedTheAdapter(t *testing.T) {
 		mutate func(peer *fakeMuxPeer)
 	}{
 		{"selecting SYN before the grant step", nil},
-		{"SYN before the INFO answer", func(peer *fakeMuxPeer) { peer.synBeforeFence = true }},
-		{"INFO answered with ERROR_HOST", func(peer *fakeMuxPeer) { peer.infoErrorHost = true }},
+		{"SYN whose snapshot missed the bid", func(peer *fakeMuxPeer) { peer.synBeforeSelection = true }},
 	}
 	for _, invariant := range []string{"PX01", "PX02"} {
 		for _, tc := range cases {
@@ -1227,4 +1122,292 @@ func TestEbusdCommandAddressReachesTheCellCommands(t *testing.T) {
 	if _, err := newExecuteFixture(t, []string{"ENH-AD01"}, func(options *RunnerOptions) { options.EbusdCommandAddr = "" }); err == nil {
 		t.Fatalf("an exported address without --ebusd-command-addr was accepted")
 	}
+}
+
+type matrixMetricsTransport func(*http.Request) (*http.Response, error)
+
+func (transport matrixMetricsTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
+}
+
+func (peer *fakeMuxPeer) metricsClient() *http.Client {
+	return &http.Client{Transport: matrixMetricsTransport(func(request *http.Request) (*http.Response, error) {
+		peer.mu.Lock()
+		defer peer.mu.Unlock()
+		var body strings.Builder
+		fmt.Fprintf(&body, "# TYPE %s counter\n", startHandoffsMetric)
+		for initiator, count := range peer.handoffs {
+			fmt.Fprintf(&body, "%s{initiator=\"0x%02x\"} %d\n", startHandoffsMetric, initiator, count)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body.String()))}, nil
+	})}
+}
+
+func TestBidHandoffIgnoresTrafficUntilItsCounterRises(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		symbols   []byte
+		increases bool
+	}{
+		{"START after SYN snapshot before delivery", []byte{protocol.SymbolSyn, 0x31}, false},
+		{"SYN only", []byte{protocol.SymbolSyn, protocol.SymbolSyn}, false},
+		{"SYN only then handoff", []byte{protocol.SymbolSyn, protocol.SymbolSyn}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, peer := net.Pipe()
+			defer func() { _ = client.Close() }()
+			defer func() { _ = peer.Close() }()
+			const source = byte(0xF7)
+			var own, other atomic.Uint64
+			own.Store(7)
+			start := make(chan byte, 1)
+			go func() {
+				wireSession := &enhContenderSession{conn: peer, ctx: context.Background(), timeout: time.Second}
+				frame, err := nextTargetFrame(wireSession)
+				if err != nil || frame.Command != transport.ENHReqStart {
+					return
+				}
+				start <- frame.Data
+				for _, symbol := range test.symbols {
+					if err := wireSession.send(transport.ENHResReceived, symbol); err != nil {
+						return
+					}
+				}
+				other.Store(8)
+				if test.increases {
+					own.Add(1)
+				}
+				// Leave the socket quiet after the handoff so the proof
+				// must come from the counter rather than another symbol.
+			}()
+			var firstOwn, firstOther uint64
+			calls := 0
+			runner := &Runner{
+				metricsURL: "http://gateway.invalid/metrics",
+				metricsClient: &http.Client{Transport: matrixMetricsTransport(func(*http.Request) (*http.Response, error) {
+					calls++
+					if calls == 1 {
+						firstOwn, firstOther = own.Load(), other.Load()
+					}
+					body := fmt.Sprintf("%s{initiator=\"0x31\"} %d\n%s{initiator=\"0xf7\"} %d\n",
+						startHandoffsMetric, other.Load(), startHandoffsMetric, own.Load())
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})},
+			}
+			session := &enhContenderSession{conn: client, ctx: context.Background(), timeout: 100 * time.Millisecond}
+			err := bidUntilInFlight(session, source, runner.startHandoffs(source))
+			if calls < 2 || firstOwn != 7 || firstOther != 0 {
+				t.Fatalf("baseline own=%d other=%d, scrapes=%d", firstOwn, firstOther, calls)
+			}
+			select {
+			case initiator := <-start:
+				if initiator != source {
+					t.Fatalf("START initiator=%02x, want %02x", initiator, source)
+				}
+			default:
+				t.Fatal("no START reached the peer")
+			}
+			if test.increases && err != nil {
+				t.Fatalf("handoff on quiet bus: %v", err)
+			}
+			if !test.increases && (err == nil || !strings.Contains(err.Error(), "stayed queued")) {
+				t.Fatalf("unforwarded START was not left queued: %v", err)
+			}
+		})
+	}
+}
+
+func TestGatewayCounterRequiresItsFamily(t *testing.T) {
+	missing := fmt.Errorf("unavailable")
+	tests := []struct {
+		name string
+		text string
+		want uint64
+		fail bool
+	}{
+		{"wrong family", responderEventsMetric + "{initiator=\"0xf7\"} 9", 0, true},
+		{"wrong label value", startHandoffsMetric + "{initiator=\"0x31\"} 9", 0, false},
+		{"wrong label name", startHandoffsMetric + "{event=\"0xf7\"} 9", 0, false},
+		{"advertised but sparse", "# TYPE " + startHandoffsMetric + " counter", 0, false},
+		{"matching family, label and value", startHandoffsMetric + "{initiator=\"0xf7\"} 9", 9, false},
+		{"malformed sample", startHandoffsMetric + "{initiator=\"0xf7\"} NaN", 0, true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			count, err := readGatewayCounter(bufio.NewScanner(strings.NewReader(test.text)), startHandoffsMetric, `initiator="0xf7"`, missing)
+			if count != test.want || (err != nil) != test.fail {
+				t.Fatalf("count=%d err=%v, want %d fail=%v", count, err, test.want, test.fail)
+			}
+		})
+	}
+}
+
+func TestLocalTargetReportsTimingAndRequiresLateRejectionAndCount(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		invariant string
+		rejection byte
+		increase  uint64
+		wantError string
+	}{
+		{"echoed request", "PX09", 0, 0, ""},
+		{"timed answer", "PX10", 0, 0, ""},
+		{"rejected and counted", "PX11", 0x09, 1, ""},
+		{"rejected only", "PX11", 0x09, 0, "late counter did not rise"},
+		{"counted without late rejection", "PX11", 0x08, 1, "await explicit late rejection"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const source, destination = 0xF7, 0x15
+			target, targetPeer := net.Pipe()
+			contender, contenderPeer := net.Pipe()
+			for _, conn := range []net.Conn{target, targetPeer, contender, contenderPeer} {
+				defer func() { _ = conn.Close() }()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			var count atomic.Uint64
+			runner := &Runner{
+				nowUTC:     time.Now,
+				workload:   workloadAddresses{initiator: source, initiatorSet: true, localTarget: destination, localTargetSet: true},
+				metricsURL: "http://gateway.invalid/metrics",
+				metricsClient: &http.Client{Transport: matrixMetricsTransport(func(*http.Request) (*http.Response, error) {
+					body := fmt.Sprintf("%s{event=\"late\"} %d\n%s{event=\"stale\"} 51\n",
+						responderEventsMetric, count.Load(), responderEventsMetric)
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})},
+				dial: func(context.Context, string) (net.Conn, error) {
+					if target != nil {
+						conn := target
+						target = nil
+						return conn, nil
+					}
+					return contender, nil
+				},
+			}
+			replay := make(chan error, 1)
+			go func() {
+				defer func() { _ = targetPeer.Close() }()
+				defer func() { _ = contenderPeer.Close() }()
+				target := &enhContenderSession{conn: targetPeer, ctx: ctx, timeout: time.Second}
+				client := &enhContenderSession{conn: contenderPeer, ctx: ctx, timeout: time.Second}
+				replay <- replayLocalTarget(target, client, source, destination, test.invariant == "PX11", test.rejection, func() {
+					count.Add(test.increase)
+				})
+			}()
+			dir := t.TempDir()
+			for _, cell := range GenerateAdapterMuxV2Cases("") {
+				if cell.ID != "ENH-"+test.invariant {
+					continue
+				}
+				result := runner.runClientWorkload(ctx, cell, dir, nil)
+				if test.wantError != "" {
+					if result.Status != actualStatusFailed || !strings.Contains(result.Error, test.wantError) {
+						t.Fatalf("result = %+v, want failure %q", result, test.wantError)
+					}
+					return
+				}
+				if result.Status != actualStatusPassed {
+					t.Fatalf("result = %+v, replay = %v", result, <-replay)
+				}
+			}
+			if err := <-replay; err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(dir, "client.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report struct{ Record localTargetRecord }
+			if err := json.Unmarshal(data, &report); err != nil {
+				t.Fatal(err)
+			}
+			record := report.Record
+			if !record.EchoedRequest {
+				t.Fatal("the complete echoed request is missing")
+			}
+			if test.invariant == "PX11" {
+				if !record.LateRejected || record.LateCountIncrease != 1 {
+					t.Fatalf("late evidence = %+v", record)
+				}
+			} else {
+				if !record.ReplyVerified || record.RequestToAnswerNS == nil || *record.RequestToAnswerNS <= 0 {
+					t.Fatalf("timing evidence = %+v", record)
+				}
+				t.Logf("%s request_to_answer_ns=%d", test.invariant, *record.RequestToAnswerNS)
+			}
+		})
+	}
+}
+
+func replayLocalTarget(target, client *enhContenderSession, source, destination byte, late bool, rejection byte, countLate func()) error {
+	// Model only the mux's northbound contract. The native ENS and ENH
+	// adapter paths are replayed independently in adaptermux.
+	type frame struct {
+		session *enhContenderSession
+		send    bool
+		command transport.ENHCommand
+		data    byte
+	}
+	steps := []frame{
+		{target, false, 0x4, destination}, {target, true, 0x4, destination},
+		{client, false, transport.ENHReqInit, 0}, {client, true, transport.ENHResResetted, 0},
+		{client, false, transport.ENHReqStart, source}, {client, true, transport.ENHResStarted, source},
+		{target, true, transport.ENHResReceived, source},
+	}
+	for _, b := range []byte{destination, 0x07, 0x04, 0x00} {
+		steps = append(steps, frame{client, false, transport.ENHReqSend, b},
+			frame{client, true, transport.ENHResReceived, b}, frame{target, true, transport.ENHResReceived, b})
+		if b == destination {
+			steps = append(steps, frame{target, true, 0x6, 0x42})
+		}
+	}
+	response := []byte{10, 0xA9, 'M', 'A', 'T', 'R', 'X', 0x01, 0x00, 0x02, 0x00}
+	response = append(response, protocol.CRC(response))
+	answer := append([]byte{0}, response...)
+	steps = append(steps, frame{target, false, 0x6, 0x42})
+	for _, b := range answer {
+		steps = append(steps, frame{target, false, 0x7, b})
+	}
+	if !late {
+		steps = append(steps, frame{target, false, 0x8, byte(len(answer))},
+			frame{target, false, transport.ENHReqInfo, 0}, frame{target, true, transport.ENHResErrorHost, 0})
+	}
+	crc := protocol.CRC([]byte{source, destination, 0x07, 0x04, 0})
+	wireCRC := escapeSymbols([]byte{crc})
+	for _, b := range wireCRC {
+		steps = append(steps, frame{client, false, transport.ENHReqSend, b}, frame{client, true, transport.ENHResReceived, b})
+	}
+	if !late {
+		steps = append(steps, frame{client, true, transport.ENHResReceived, 0})
+	}
+	for _, b := range wireCRC {
+		steps = append(steps, frame{target, true, transport.ENHResReceived, b})
+	}
+	if late {
+		steps = append(steps, frame{target, true, 0x7, 0x03}, frame{target, false, 0x8, byte(len(answer))},
+			frame{target, true, 0xD, rejection})
+		if rejection == 0x09 {
+			steps = append(steps, frame{client, true, transport.ENHResReceived, protocol.SymbolSyn})
+		}
+	} else {
+		for _, b := range escapeSymbols(response) {
+			steps = append(steps, frame{client, true, transport.ENHResReceived, b})
+		}
+		for _, b := range []byte{0, protocol.SymbolSyn} {
+			steps = append(steps, frame{client, false, transport.ENHReqSend, b}, frame{client, true, transport.ENHResReceived, b})
+		}
+	}
+	for _, step := range steps {
+		if step.send {
+			if late && step.command == 0xD {
+				countLate()
+			}
+			if err := step.session.send(step.command, step.data); err != nil {
+				return err
+			}
+		} else if err := expectTargetFrame(step.session, step.command, step.data); err != nil {
+			return err
+		}
+	}
+	return nil
 }

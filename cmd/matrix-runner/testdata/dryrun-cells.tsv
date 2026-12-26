@@ -17,9 +17,9 @@ ENS-PX05	mux-invariant	ens	PX05	PX	mux	PL-04	reserved	planned	fifo_order_superse
 ENS-PX06	mux-invariant	ens	PX06	PX	mux	PL-04	reserved	planned	fifo_order_superseded_by_address_priority	pass	-
 ENS-PX07	mux-invariant	ens	PX07	PX	mux	PL-04	reserved	planned	fifo_order_superseded_by_address_priority	pass	-
 ENS-PX08	mux-invariant	ens	PX08	PX	mux	PL-04	reserved	planned	fifo_order_superseded_by_address_priority	pass	-
-ENS-PX09	mux-invariant	ens	PX09	PX	mux	PL-02	reserved	planned	mux_local_responder_not_implemented	pass	-
-ENS-PX10	mux-invariant	ens	PX10	PX	mux	PL-02	reserved	planned	mux_local_responder_not_implemented	pass	-
-ENS-PX11	mux-invariant	ens	PX11	PX	mux	PL-02	reserved	planned	mux_local_responder_not_implemented	pass	-
+ENS-PX09	mux-invariant	ens	PX09	PX	mux	-	planned	planned	-	pass	-
+ENS-PX10	mux-invariant	ens	PX10	PX	mux	-	planned	planned	-	pass	-
+ENS-PX11	mux-invariant	ens	PX11	PX	mux	-	planned	planned	-	pass	-
 ENS-PX12	mux-invariant	ens	PX12	PX	mux	-	planned	planned	-	pass	-
 ENS-CX01	mux-coexistence	ens	CX01	CX	mux	-	planned	planned	-	pass	-
 ENH-AD01	mux-invariant	enh	AD01	AD	mux	-	planned	planned	-	pass	-
@@ -41,9 +41,9 @@ ENH-PX05	mux-invariant	enh	PX05	PX	mux	PL-04	reserved	planned	fifo_order_superse
 ENH-PX06	mux-invariant	enh	PX06	PX	mux	PL-04	reserved	planned	fifo_order_superseded_by_address_priority	pass	-
 ENH-PX07	mux-invariant	enh	PX07	PX	mux	PL-04	reserved	planned	fifo_order_superseded_by_address_priority	pass	-
 ENH-PX08	mux-invariant	enh	PX08	PX	mux	PL-04	reserved	planned	fifo_order_superseded_by_address_priority	pass	-
-ENH-PX09	mux-invariant	enh	PX09	PX	mux	PL-02	reserved	planned	mux_local_responder_not_implemented	pass	-
-ENH-PX10	mux-invariant	enh	PX10	PX	mux	PL-02	reserved	planned	mux_local_responder_not_implemented	pass	-
-ENH-PX11	mux-invariant	enh	PX11	PX	mux	PL-02	reserved	planned	mux_local_responder_not_implemented	pass	-
+ENH-PX09	mux-invariant	enh	PX09	PX	mux	-	planned	planned	-	pass	-
+ENH-PX10	mux-invariant	enh	PX10	PX	mux	-	planned	planned	-	pass	-
+ENH-PX11	mux-invariant	enh	PX11	PX	mux	-	planned	planned	-	pass	-
 ENH-PX12	mux-invariant	enh	PX12	PX	mux	-	planned	planned	-	pass	-
 ENH-CX01	mux-coexistence	enh	CX01	CX	mux	-	planned	planned	-	pass	-
 UDP-AD01	mux-invariant	udp	AD01	AD	mux	PL-01	reserved	planned	mux_southbound_plain_not_implemented	pass	-

@@ -123,15 +123,15 @@ func TestAdapterMuxV2CategoryPrecedence(t *testing.T) {
 		id   string
 		want string // category ID, "" for executable
 	}{
-		{"UARTENS-PX09", "BI-02"}, // BI-02 over PL-02
+		{"UARTENS-PX09", "BI-02"},
 		{"UARTENH-AD05", "BI-02"}, // BI-02 over executable
 		{"UARTRAW-PX05", "BI-02"}, // BI-02 over re-specification
 		{"UARTRAW-AD01", "BI-02"},
-		{"UDP-PX10", "PL-01"}, // PL-01 over PL-02
+		{"UDP-PX10", "PL-01"},
 		{"TCP-AD08", "PL-01"}, // PL-01 over executable
 		{"TCP-AD07", "PL-01"}, // PL-01 over re-specification
 		{"UDP-CX01", "PL-01"},
-		{"ENS-PX11", "PL-02"},
+		{"ENS-PX11", ""},
 		{"ENH-AD12", ""},
 		{"ENS-AD05", ""},
 		{"ENH-AD08", ""},
@@ -156,10 +156,10 @@ func TestAdapterMuxV2CategoryPrecedence(t *testing.T) {
 		}
 	}
 
-	// No inventory cell carries more than one of the PL-02, PL-04 and
+	// No inventory cell carries more than one of the PL-04 and
 	// re-specification flags, so the lower part of the order is checked on a
 	// synthetic spec.
-	all := InvariantSpec{localResponder: true, fifoOrderSuperseded: true, respec: true}
+	all := InvariantSpec{fifoOrderSuperseded: true, respec: true}
 	order := []struct {
 		row  adapterMuxRow
 		spec InvariantSpec
@@ -167,7 +167,6 @@ func TestAdapterMuxV2CategoryPrecedence(t *testing.T) {
 	}{
 		{adapterMuxRow{uart: true, plain: true}, all, CategoryBI02},
 		{adapterMuxRow{plain: true}, all, CategoryPL01},
-		{adapterMuxRow{}, all, CategoryPL02},
 		{adapterMuxRow{}, InvariantSpec{fifoOrderSuperseded: true, respec: true}, CategoryPL04},
 		{adapterMuxRow{}, InvariantSpec{respec: true}, CategoryRespec},
 	}
@@ -188,11 +187,10 @@ func TestAdapterMuxV2CategoryCountsAndReasons(t *testing.T) {
 	reasons := map[string]string{
 		"BI-02": "uart_direct_hardware_absent",
 		"PL-01": "mux_southbound_plain_not_implemented",
-		"PL-02": "mux_local_responder_not_implemented",
 		"PL-04": "fifo_order_superseded_by_address_priority",
 	}
 	counts := map[string]int{}
-	executable := make([]string, 0, 39)
+	executable := make([]string, 0, 45)
 	for _, testCase := range GenerateAdapterMuxV2Cases("") {
 		cell := testCase.AdapterMux
 		if cell.Reserved == nil {
@@ -210,7 +208,7 @@ func TestAdapterMuxV2CategoryCountsAndReasons(t *testing.T) {
 			t.Fatalf("%s carries %s, which the gate does not accept", testCase.ID, cell.Reserved.ID)
 		}
 	}
-	want := map[string]int{"BI-02": 72, "PL-01": 48, "PL-02": 6, "PL-04": 8}
+	want := map[string]int{"BI-02": 72, "PL-01": 48, "PL-04": 8}
 	total := 0
 	for id, count := range want {
 		if counts[id] != count {
@@ -221,12 +219,12 @@ func TestAdapterMuxV2CategoryCountsAndReasons(t *testing.T) {
 	if total != len(GenerateAdapterMuxV2Cases(""))-len(executable) || counts[CategoryRespec.ID] != 0 {
 		t.Fatalf("category counts = %v; want exactly %v and no %s cell", counts, want, CategoryRespec.ID)
 	}
-	if len(executable) != 39 {
-		t.Fatalf("executable cells = %d; want 39", len(executable))
+	if len(executable) != 45 {
+		t.Fatalf("executable cells = %d; want 45", len(executable))
 	}
 	wantExecutable := []string{}
 	for _, row := range []string{"ENS", "ENH"} {
-		for _, invariant := range []string{"AD01", "AD02", "AD03", "AD04", "AD05", "AD06", "AD07", "AD08", "AD09", "AD10", "AD12", "PX01", "PX02", "PX03", "PX04", "PX12", "CX01"} {
+		for _, invariant := range []string{"AD01", "AD02", "AD03", "AD04", "AD05", "AD06", "AD07", "AD08", "AD09", "AD10", "AD12", "PX01", "PX02", "PX03", "PX04", "PX09", "PX10", "PX11", "PX12", "CX01"} {
 			wantExecutable = append(wantExecutable, row+"-"+invariant)
 		}
 	}
@@ -239,8 +237,8 @@ func TestAdapterMuxV2CategoryCountsAndReasons(t *testing.T) {
 func TestAdapterMuxV2InventoryVersionFollowsTheChangedCategories(t *testing.T) {
 	t.Parallel()
 
-	if AdapterMuxV2InventoryVersion != "3" {
-		t.Fatalf("inventory version = %q; want 3 (AD05, AD08 and AD12 became executable)", AdapterMuxV2InventoryVersion)
+	if AdapterMuxV2InventoryVersion != "4" {
+		t.Fatalf("inventory version = %q; want 4 (local target cells became executable)", AdapterMuxV2InventoryVersion)
 	}
 }
 
@@ -376,9 +374,8 @@ func TestAdapterMuxV2Classification(t *testing.T) {
 	byID := adapterMuxCaseMap(t)
 	want := map[CellClass][]string{
 		CellClassPassive:       {"AD02", "AD03", "AD05"},
-		CellClassQuery:         {"AD01", "AD06", "AD07", "AD08", "AD10", "AD12", "PX01", "PX02", "PX03", "PX04", "PX05", "PX06", "PX07", "PX08", "PX12", "CX01"},
+		CellClassQuery:         {"AD01", "AD06", "AD07", "AD08", "AD10", "AD12", "PX01", "PX02", "PX03", "PX04", "PX05", "PX06", "PX07", "PX08", "PX09", "PX10", "PX11", "PX12", "CX01"},
 		CellClassAdapterAction: {"AD04", "AD09"},
-		CellClassNotExecuted:   {"PX09", "PX10", "PX11"},
 	}
 	for class, invariants := range want {
 		for _, row := range []string{"ENS", "ENH"} {

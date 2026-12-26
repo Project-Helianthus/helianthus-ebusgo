@@ -74,7 +74,7 @@ import json
 import sys
 
 # BEGIN adaptermux-v2 inventory declaration
-INVENTORY_VERSION = "3"
+INVENTORY_VERSION = "4"
 SUITE = "adaptermux-v2"
 # Accepted categories: the outcome a cell of the category carries and the
 # reason string it must name. BI-01 applies to executable cells only.
@@ -82,7 +82,6 @@ CATEGORIES = {
     "BI-01": ("blocked-infra", "adapter_no_signal"),
     "BI-02": ("blocked-infra", "uart_direct_hardware_absent"),
     "PL-01": ("planned", "mux_southbound_plain_not_implemented"),
-    "PL-02": ("planned", "mux_local_responder_not_implemented"),
     "PL-04": ("planned", "fifo_order_superseded_by_address_priority"),
 }
 EXPECTED_FAILURES = {
@@ -110,9 +109,9 @@ ENS-PX05 ENS ens PX05 PL-04
 ENS-PX06 ENS ens PX06 PL-04
 ENS-PX07 ENS ens PX07 PL-04
 ENS-PX08 ENS ens PX08 PL-04
-ENS-PX09 ENS ens PX09 PL-02
-ENS-PX10 ENS ens PX10 PL-02
-ENS-PX11 ENS ens PX11 PL-02
+ENS-PX09 ENS ens PX09 -
+ENS-PX10 ENS ens PX10 -
+ENS-PX11 ENS ens PX11 -
 ENS-PX12 ENS ens PX12 -
 ENS-CX01 ENS ens CX01 -
 ENH-AD01 ENH enh AD01 -
@@ -134,9 +133,9 @@ ENH-PX05 ENH enh PX05 PL-04
 ENH-PX06 ENH enh PX06 PL-04
 ENH-PX07 ENH enh PX07 PL-04
 ENH-PX08 ENH enh PX08 PL-04
-ENH-PX09 ENH enh PX09 PL-02
-ENH-PX10 ENH enh PX10 PL-02
-ENH-PX11 ENH enh PX11 PL-02
+ENH-PX09 ENH enh PX09 -
+ENH-PX10 ENH enh PX10 -
+ENH-PX11 ENH enh PX11 -
 ENH-PX12 ENH enh PX12 -
 ENH-CX01 ENH enh CX01 -
 UDP-AD01 UDP udp AD01 PL-01
@@ -377,7 +376,7 @@ for case_id in order:
         if infra_reason != CATEGORIES["BI-01"][1]:
             problems.append("%s: blocked-infra with unaccepted reason %s" % (case_id, infra_reason or "missing"))
     elif outcome == "planned":
-        problems.append("%s: planned outside PL-01, PL-02 and PL-04 (reason %s)" % (case_id, planned_reason or "missing"))
+        problems.append("%s: planned outside PL-01 and PL-04 (reason %s)" % (case_id, planned_reason or "missing"))
     else:
         problems.append("%s: unknown outcome %r" % (case_id, outcome))
 

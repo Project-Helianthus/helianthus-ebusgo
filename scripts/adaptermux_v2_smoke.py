@@ -74,7 +74,7 @@ EXIT_SIGNAL_MISSING = 4
 EVIDENCE_FILE = "smoke_evidence.json"
 EVIDENCE_SCHEMA = "adaptermux-v2-smoke/1"
 # The matrix inventory version whose cells this command judges.
-INVENTORY_VERSION = "3"
+INVENTORY_VERSION = "4"
 
 # The variables matrix-runner sets for the smoke command, read under the same
 # names (internal/matrix/runner.go and runner_adaptermux.go).
@@ -144,6 +144,7 @@ MUX_SESSION_DISCONTINUITIES = "ebus_adaptermux_session_discontinuities_total"
 MUX_UPSTREAM_RECONNECTS = "ebus_adaptermux_upstream_reconnects_total"
 MUX_CONTENDED_SELECTIONS = "ebus_adaptermux_contended_selections_total"
 MUX_RETAINED_BIDS = "ebus_adaptermux_retained_bids_total"
+MUX_RESPONDER_EVENTS = "ebus_adaptermux_responder_events_total"
 PASSIVE_COMPLETED = "ebus_passive_completed_transactions_total"
 WRITE_POLICY_STATE = "external_write_policy_state"
 DEDUP_ADJUDICATIONS = "observe_first_dedup_adjudications_total"
@@ -152,6 +153,7 @@ DEDUP_ADJUDICATIONS = "observe_first_dedup_adjudications_total"
 # the others are Prometheus families.
 COUNTER_SERIES = {
     "passive_completed_transactions": PASSIVE_COMPLETED,
+    "mux_responder_late": MUX_RESPONDER_EVENTS,
     "mux_transactions_done": MUX_ENDINGS,
     "mux_foreign_initiator_releases": MUX_FOREIGN,
     "mux_escape_pair_verify_failures": MUX_ESCAPE,
@@ -162,6 +164,7 @@ COUNTER_SERIES = {
 }
 
 SIGNAL_MEANING = {
+    MUX_RESPONDER_EVENTS: "local responder events (label event)",
     MUX_HELD: "the out-of-step active-arbitration hold gauge",
     MUX_SESSION_DISCONTINUITIES: "discontinuity boundaries delivered to each consumer session of the mux (label session)",
     MUX_UPSTREAM_RECONNECTS: "completed upstream reconnects of the mux",
@@ -247,6 +250,10 @@ CHECKS = {
              "requires": CONTENTION + (("mux_endings_syn_timeout", EQ0),)},
     "PX04": {"composition": "mux", "rows": ("ens", "enh"),
              "requires": CONTENTION + (("mux_endings_active_read_timeout", EQ0),)},
+    "PX09": {"composition": "mux", "rows": ("ens", "enh"), "full_window": True, "requires": ()},
+    "PX10": {"composition": "mux", "rows": ("ens", "enh"), "full_window": True, "requires": ()},
+    "PX11": {"composition": "mux", "rows": ("ens", "enh"), "signals": (MUX_RESPONDER_EVENTS,),
+             "requires": (("mux_responder_late", GT0),)},
     "PX12": {"composition": "mux", "rows": ("ens", "enh"),
              "requires": CONTENTION + (("mux_foreign_initiator_releases", EQ0),)},
     "CX01": {"composition": "mux", "rows": ("ens", "enh"),
@@ -263,9 +270,6 @@ RESERVED = {
     "PX06": "fifo_order_superseded_by_address_priority",
     "PX07": "fifo_order_superseded_by_address_priority",
     "PX08": "fifo_order_superseded_by_address_priority",
-    "PX09": "mux_local_responder_not_implemented",
-    "PX10": "mux_local_responder_not_implemented",
-    "PX11": "mux_local_responder_not_implemented",
 }
 
 RESERVED_ROWS = {
@@ -577,6 +581,7 @@ def frame_measures(baseline, current, own):
 
 def counter_measures(baseline, current):
     measures = {
+        "mux_responder_late": metric_delta(baseline, current, MUX_RESPONDER_EVENTS, [("event", "late")]),
         "passive_completed_transactions": metric_delta(baseline, current, PASSIVE_COMPLETED),
         "mux_transactions_done": metric_delta(baseline, current, MUX_ENDINGS, [("reason", "transaction_done")]),
         "mux_foreign_initiator_releases": metric_delta(baseline, current, MUX_FOREIGN),
