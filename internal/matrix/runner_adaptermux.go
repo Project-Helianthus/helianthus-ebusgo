@@ -1,10 +1,14 @@
 package matrix
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,11 +42,10 @@ const (
 	// bidInFlightAttempts bounds the STARTs a contender sends to get one
 	// bid shown in flight. A STARTED or FAILED that arrives before that
 	// proof only makes the contender bid again.
-	bidInFlightAttempts = 5
-	// fenceInfoID is the INFO request the contender writes after each START
-	// (adapter version). The mux session answers INFO from its cache, without
-	// adapter traffic, and only after it has queued the START before it.
-	fenceInfoID = 0x00
+	bidInFlightAttempts   = 5
+	handoffPoll           = 10 * time.Millisecond
+	startHandoffsMetric   = "ebus_adaptermux_start_handoffs_total"
+	responderEventsMetric = "ebus_adaptermux_responder_events_total"
 	// absorbExpiryWait is how long the session that follows a cancelled
 	// in-flight bid waits for the grant. It outlasts the absorb bound, so
 	// a grant that waits the barrier out still arrives.
@@ -56,10 +59,12 @@ var labelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 var ipv4LikePattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+){3}$`)
 
 type workloadAddresses struct {
-	initiator    byte
-	initiatorSet bool
-	target       byte
-	targetSet    bool
+	initiator      byte
+	initiatorSet   bool
+	target         byte
+	targetSet      bool
+	localTarget    byte
+	localTargetSet bool
 }
 
 func validateLabel(flagName string, value string, required bool) error {
@@ -147,6 +152,18 @@ func validateAdapterMuxOptions(options *RunnerOptions) (workloadAddresses, error
 			return workload, fmt.Errorf("--workload-target-addr: %w", err)
 		}
 	}
+	workload.localTarget, workload.localTargetSet, err = parseWorkloadByte("--local-target-addr", options.LocalTarget)
+	if err != nil {
+		return workload, err
+	}
+	if workload.localTargetSet {
+		if _, err := ClassifyTelegram(IdentificationWorkload(workload.localTarget, 1)[0]); err != nil {
+			return workload, fmt.Errorf("--local-target-addr: %w", err)
+		}
+		if workload.targetSet && workload.localTarget == workload.target {
+			return workload, fmt.Errorf("--local-target-addr must differ from --workload-target-addr")
+		}
+	}
 	return workload, nil
 }
 
@@ -186,12 +203,15 @@ func (runner *Runner) admitAdapterMuxExecution(cases []TopologyCase) error {
 				need(options.ExplorerCommand, "--vrc-explorer-command", testCase.ID))
 		}
 		if cell.NorthboundClient != NorthboundNone {
-			if !runner.workload.targetSet {
+			if !isLocalTargetCell(cell.Invariant) && !runner.workload.targetSet {
 				checks = append(checks, fmt.Errorf("%s requires --workload-target-addr", testCase.ID))
 			}
 			if !runner.workload.initiatorSet && cell.NorthboundClient != NorthboundEbusd {
 				checks = append(checks, fmt.Errorf("%s requires --workload-initiator-addr", testCase.ID))
 			}
+		}
+		if isLocalTargetCell(cell.Invariant) && !runner.workload.localTargetSet {
+			checks = append(checks, fmt.Errorf("%s requires an unused responder-only --local-target-addr", testCase.ID))
 		}
 		if cell.Class == CellClassAdapterAction && options.ConfirmAdapterAction == nil {
 			checks = append(checks, fmt.Errorf("%s is class W and needs an operator confirmation at action time", testCase.ID))
@@ -655,6 +675,8 @@ func (runner *Runner) runClientWorkload(ctx context.Context, testCase TopologyCa
 			record, err = runner.runEchoPair(ctx)
 		case invariantEscapedReads:
 			record, err = runner.runEscapedReads(ctx)
+		case "PX09", "PX10", "PX11":
+			record, err = runner.runLocalTarget(ctx, cell.Invariant)
 		default:
 			record, err = runner.runContenderStimulus(ctx, cell.Invariant)
 		}
@@ -736,6 +758,9 @@ var contenderStimuli = map[string]string{
 	"PX02": StimulusCancelledBid,
 	"PX03": StimulusCommandWithoutCRC,
 	"PX04": StimulusResponseUnacknowledged,
+	"PX09": "target-receive-echo",
+	"PX10": "target-timed-identification",
+	"PX11": "target-late-commit",
 	"PX12": StimulusNonOwnerSend,
 }
 
@@ -787,7 +812,7 @@ func (runner *Runner) runContenderStimulus(ctx context.Context, invariant string
 		if err != nil {
 			return fail(err)
 		}
-		bidErr := bidUntilInFlight(first, source)
+		bidErr := bidUntilInFlight(first, source, runner.startHandoffs(source))
 		absorbFrom = time.Now()
 		_ = first.conn.Close()
 		if bidErr != nil {
@@ -806,7 +831,7 @@ func (runner *Runner) runContenderStimulus(ctx context.Context, invariant string
 	case StimulusReplacedBid:
 		// replaceInFlightBid installs the result watch before it writes the
 		// replacement START.
-		observed, replacedAt, err := replaceInFlightBid(session, source)
+		observed, replacedAt, err := replaceInFlightBid(session, source, runner.startHandoffs(source))
 		record.Observed = observed
 		absorbFrom = replacedAt
 		if err != nil {
@@ -912,107 +937,124 @@ type bidForwarded struct {
 	message  transport.ENHMessage
 }
 
-// infoFence follows the answers to the INFO requests the contender writes
-// after its STARTs. The mux answers an INFO with a length frame and that
-// many data frames, or with ERROR_HOST when it has no cached answer; the
-// answers arrive in request order.
-type infoFence struct {
-	// requested counts INFO requests whose answer has not completed.
-	requested int
-	// tail counts the data frames still owed by the answer in progress.
-	tail int
+func gatewayMetricsURL() string {
+	if endpoint := strings.TrimSpace(os.Getenv("MATRIX_METRICS_URL")); endpoint != "" {
+		return endpoint
+	}
+	if base := strings.TrimRight(strings.TrimSpace(os.Getenv("MATRIX_GATEWAY_BASE_URL")), "/"); base != "" {
+		return base + "/metrics"
+	}
+	return ""
 }
 
-func (fence *infoFence) sent() { fence.requested++ }
-
-// done is true once every requested answer has completed.
-func (fence *infoFence) done() bool { return fence.requested == 0 && fence.tail == 0 }
-
-// consume takes one INFO frame of an answer and reports whether it was one.
-func (fence *infoFence) consume(message transport.ENHMessage) bool {
-	if message.Command != transport.ENHResInfo {
-		return false
+// gatewayCounter reads one of the mux's single-label counters from the
+// same metrics surface as smoke. An advertised family can have sparse labels.
+func (runner *Runner) gatewayCounter(ctx context.Context, metric, selectLabel string) (uint64, error) {
+	missing := fmt.Errorf("not measured: gateway counter %s is unavailable", metric)
+	if runner.metricsURL == "" {
+		return 0, missing
 	}
-	if fence.tail > 0 {
-		fence.tail--
-	} else {
-		fence.tail = int(message.Data)
+	ctx, cancel := context.WithTimeout(ctx, clientStepTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, runner.metricsURL, nil)
+	if err != nil {
+		return 0, missing
 	}
-	if fence.tail == 0 && fence.requested > 0 {
-		fence.requested--
+	response, err := runner.metricsClient.Do(request)
+	if err != nil {
+		return 0, missing
 	}
-	return true
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return 0, missing
+	}
+	return readGatewayCounter(bufio.NewScanner(response.Body), metric, selectLabel, missing)
 }
 
-// consumeErrorHost takes an ERROR_HOST that answers an INFO request.
-func (fence *infoFence) consumeErrorHost() bool {
-	if fence.requested == 0 || fence.tail != 0 {
-		return false
-	}
-	fence.requested--
-	return true
-}
-
-// awaitBidForwarded waits until the outstanding START has been written to
-// the adapter. The mux selects an idle bid at a SYN and writes it to the
-// adapter in the same step of its read loop, but it delivers that SYN to
-// the sessions before the step, so the SYN alone does not prove the bid
-// was sent. The proof has two parts. The INFO request written after the
-// START is answered by the mux session only after it queued the bid, so a
-// SYN delivered after the whole answer is one the bid waited for, and an
-// earlier or buffered SYN does not count. The next symbol the mux delivers
-// after that SYN comes from a later step of the read loop, so the step
-// that selected and wrote the bid has returned. Silence is not proof: on a
-// busy bus the bid may still be queued. A STARTED or FAILED before the
-// proof, or buffered with it, is returned as answered, not as an error.
-//
-// Recorded limit: the mux takes the bid snapshot of a SYN before it
-// releases its state lock to deliver that SYN, so a START queued in between
-// is answered by the INFO fence first while that SYN's grant step leaves it
-// queued; a grant step that declines at an admission or selection gate
-// leaves it queued as well. The ENH stream does not tell these rare cases
-// from a forwarded bid, so the proof can pass on a queued bid until the mux
-// exposes a hand-off signal the runner can read.
-func awaitBidForwarded(session *enhContenderSession, fence *infoFence) (bidForwarded, error) {
-	saved := session.timeout
-	defer func() { session.timeout = saved }()
-	deadline := time.Now().Add(saved)
-	queued := fmt.Errorf("%w: START stayed queued: no symbol after a SYN showed the bid in flight", errStimulusNotObserved)
-	synAfterFence := false
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return bidForwarded{}, queued
+func readGatewayCounter(lines *bufio.Scanner, metric, selectLabel string, missing error) (uint64, error) {
+	var present, readSample bool
+	var count uint64
+	for lines.Scan() {
+		line := lines.Text()
+		if line == "# TYPE "+metric+" counter" || strings.HasPrefix(line, metric+"{") {
+			present = true
 		}
-		session.timeout = remaining
-		message, err := session.next()
-		if err != nil {
-			if message.Command == transport.ENHResErrorHost && fence.consumeErrorHost() {
-				continue
-			}
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				return bidForwarded{}, queued
-			}
-			return bidForwarded{}, fmt.Errorf("await the bid to go in flight: %w", err)
-		}
-		if fence.consume(message) {
+		prefix := metric + "{" + selectLabel + "}"
+		value, ok := strings.CutPrefix(line, prefix)
+		if !ok {
 			continue
 		}
-		switch message.Command {
-		case transport.ENHResReceived:
-			if !fence.done() {
-				continue
-			}
-			if synAfterFence {
-				if result, ok := bufferedResult(session, fence); ok {
-					return bidForwarded{answered: true, message: result}, nil
-				}
+		fields := strings.Fields(value)
+		if readSample || len(fields) == 0 {
+			return 0, missing
+		}
+		var err error
+		count, err = strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			return 0, missing
+		}
+		readSample = true
+	}
+	if lines.Err() != nil || !present {
+		return 0, missing
+	}
+	return count, nil
+}
+
+type handoffReader func(context.Context) (uint64, error)
+
+func (runner *Runner) startHandoffs(initiator byte) handoffReader {
+	return func(ctx context.Context) (uint64, error) {
+		return runner.gatewayCounter(ctx, startHandoffsMetric, fmt.Sprintf(`initiator="0x%02x"`, initiator))
+	}
+}
+
+// awaitBidForwarded polls the handoff counter independently of bus symbols.
+// An arbitration reply already on the stream ends this attempt.
+func awaitBidForwarded(session *enhContenderSession, before uint64, read handoffReader) (bidForwarded, error) {
+	saved := session.timeout
+	defer func() { session.timeout = saved }()
+	ctx, cancel := context.WithTimeout(session.ctx, saved)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	queued := fmt.Errorf("%w: START stayed queued: its initiator handoff counter did not rise", errStimulusNotObserved)
+	for {
+		result, err := readBidResultUntil(session, time.Now().Add(min(handoffPoll, time.Until(deadline))))
+		if result.answered || err != nil {
+			return result, err
+		}
+		if !time.Now().Before(deadline) {
+			return bidForwarded{}, queued
+		}
+		after, err := read(ctx)
+		if err != nil {
+			return bidForwarded{}, err
+		}
+		if after < before {
+			return bidForwarded{}, fmt.Errorf("not measured: initiator handoff counter decreased")
+		}
+		if after > before {
+			// A reply can have reached the socket during the scrape.
+			return readBidResultUntil(session, time.Now().Add(min(time.Millisecond, time.Until(deadline))))
+		}
+	}
+}
+
+func readBidResultUntil(session *enhContenderSession, deadline time.Time) (bidForwarded, error) {
+	for {
+		session.timeout = time.Until(deadline)
+		if session.timeout <= 0 && len(session.pending) == 0 {
+			return bidForwarded{}, nil
+		}
+		message, err := session.next()
+		if err != nil {
+			var timeout net.Error
+			if errors.As(err, &timeout) && timeout.Timeout() {
 				return bidForwarded{}, nil
 			}
-			if message.Data == protocol.SymbolSyn {
-				synAfterFence = true
-			}
+			return bidForwarded{}, err
+		}
+		switch message.Command {
 		case transport.ENHResStarted, transport.ENHResFailed:
 			return bidForwarded{answered: true, message: message}, nil
 		case transport.ENHResResetted:
@@ -1021,44 +1063,18 @@ func awaitBidForwarded(session *enhContenderSession, fence *infoFence) (bidForwa
 	}
 }
 
-// bufferedResult takes the frames already received with the proof that a
-// bid was forwarded and returns a STARTED or FAILED among them. A result
-// that came in the same read as that proof may have been produced before
-// the bid was replaced or abandoned, so it ends the attempt instead.
-func bufferedResult(session *enhContenderSession, fence *infoFence) (transport.ENHMessage, bool) {
-	for len(session.pending) > 0 {
-		message := session.pending[0]
-		session.pending = session.pending[1:]
-		if fence.consume(message) {
-			continue
-		}
-		if message.Command == transport.ENHResErrorHost {
-			fence.consumeErrorHost()
-			continue
-		}
-		if message.Command == transport.ENHResStarted || message.Command == transport.ENHResFailed {
-			return message, true
-		}
-	}
-	return transport.ENHMessage{}, false
-}
-
-// bidUntilInFlight sends START for initiator, followed by the INFO fence,
-// until one bid is shown forwarded with its result still outstanding. A
-// bid answered before that proof does not end the stimulus: a STARTED is
-// released and the contender bids again, a FAILED is followed by another
-// bid.
-func bidUntilInFlight(session *enhContenderSession, initiator byte) error {
-	var fence infoFence
+// bidUntilInFlight retries a bid whose arbitration result arrived before
+// the handoff could be observed. Release an already granted bid first.
+func bidUntilInFlight(session *enhContenderSession, initiator byte, read handoffReader) error {
 	for attempt := 0; attempt < bidInFlightAttempts; attempt++ {
+		before, err := read(session.ctx)
+		if err != nil {
+			return err
+		}
 		if err := session.send(transport.ENHReqStart, initiator); err != nil {
 			return err
 		}
-		if err := session.send(transport.ENHReqInfo, fenceInfoID); err != nil {
-			return err
-		}
-		fence.sent()
-		forwarded, err := awaitBidForwarded(session, &fence)
+		forwarded, err := awaitBidForwarded(session, before, read)
 		if err != nil {
 			return err
 		}
@@ -1080,9 +1096,9 @@ func bidUntilInFlight(session *enhContenderSession, initiator byte) error {
 // replacement START is written, so a STARTED or FAILED naming the replaced
 // initiator fails the cell even when it arrives in the same read as the
 // replacement grant. replacedAt is when the replacement START was written.
-func replaceInFlightBid(session *enhContenderSession, source byte) (string, time.Time, error) {
+func replaceInFlightBid(session *enhContenderSession, source byte, read handoffReader) (string, time.Time, error) {
 	replacement := otherInitiator(source)
-	if err := bidUntilInFlight(session, source); err != nil {
+	if err := bidUntilInFlight(session, source, read); err != nil {
 		return "", time.Time{}, err
 	}
 	session.conn = &resultWatchConn{Conn: session.conn, initiator: source}
@@ -1491,5 +1507,299 @@ func (runner *Runner) runExplorerClient(ctx context.Context, logDir string) (Exp
 	if record.Refused > 0 {
 		return record, fmt.Errorf("%w: %d explorer command(s) refused", ErrWriteGuardRefused, record.Refused)
 	}
+	return record, nil
+}
+
+// These control frames are exchanged only with the mux's registered target
+// session. Ordinary ENH sessions keep using the normal transport parser.
+const (
+	targetRegister transport.ENHCommand = 0x4
+	targetSlot     transport.ENHCommand = 0x6
+	targetBegin                         = targetSlot
+	targetSlotEnd  transport.ENHCommand = 0x7
+	targetStage                         = targetSlotEnd
+	targetCommit   transport.ENHCommand = 0x8
+	targetError    transport.ENHCommand = 0xD
+	targetLate     byte                 = 0x09
+	targetNotReady byte                 = 0x03
+)
+
+type localTargetRecord struct {
+	Invariant         string `json:"invariant"`
+	Stimulus          string `json:"stimulus"`
+	EchoedRequest     bool   `json:"echoed_request"`
+	ReplyVerified     bool   `json:"reply_verified"`
+	RequestToAnswerNS *int64 `json:"request_to_answer_ns,omitempty"`
+	LateRejected      bool   `json:"late_rejected,omitempty"`
+	LateCountIncrease uint64 `json:"late_count_increase,omitempty"`
+}
+
+func isLocalTargetCell(invariant string) bool {
+	return invariant == "PX09" || invariant == "PX10" || invariant == "PX11"
+}
+
+func nextTargetFrame(session *enhContenderSession) (transport.ENHMessage, error) {
+	var frame [2]byte
+	if err := session.ctx.Err(); err != nil {
+		return transport.ENHMessage{}, err
+	}
+	_ = session.conn.SetReadDeadline(time.Now().Add(session.timeout))
+	if _, err := io.ReadFull(session.conn, frame[:1]); err != nil {
+		return transport.ENHMessage{}, err
+	}
+	if frame[0]&0x80 == 0 {
+		return transport.ENHMessage{Command: transport.ENHResReceived, Data: frame[0]}, nil
+	}
+	if _, err := io.ReadFull(session.conn, frame[1:]); err != nil {
+		return transport.ENHMessage{}, err
+	}
+	if frame[0]&0xC0 != 0xC0 || frame[1]&0xC0 != 0x80 {
+		return transport.ENHMessage{}, fmt.Errorf("%w: malformed target frame", errContenderProtocol)
+	}
+	return transport.ENHMessage{
+		Command: transport.ENHCommand((frame[0] >> 2) & 0x0F),
+		Data:    (frame[0]&0x03)<<6 | frame[1]&0x3F,
+	}, nil
+}
+
+func expectTargetFrame(session *enhContenderSession, command transport.ENHCommand, data byte) error {
+	frame, err := nextTargetFrame(session)
+	if err != nil {
+		return err
+	}
+	if frame.Command != command || frame.Data != data {
+		return fmt.Errorf("%w: target frame %x/%02x, want %x/%02x", errContenderProtocol,
+			frame.Command, frame.Data, command, data)
+	}
+	return nil
+}
+
+// awaitTargetFrame skips background RECEIVED traffic before the contender
+// starts its request. Target errors and other control frames fail closed.
+func awaitTargetFrame(session *enhContenderSession, command transport.ENHCommand, data byte) error {
+	saved := session.timeout
+	defer func() { session.timeout = saved }()
+	deadline := time.Now().Add(saved)
+	for time.Now().Before(deadline) {
+		session.timeout = time.Until(deadline)
+		frame, err := nextTargetFrame(session)
+		if err != nil {
+			return err
+		}
+		if frame.Command == command && frame.Data == data {
+			return nil
+		}
+		if frame.Command != transport.ENHResReceived {
+			return fmt.Errorf("%w: unexpected target frame %x/%02x", errContenderProtocol, frame.Command, frame.Data)
+		}
+	}
+	return fmt.Errorf("%w: requested target frame did not arrive", errStimulusNotObserved)
+}
+
+func (runner *Runner) runLocalTarget(ctx context.Context, invariant string) (localTargetRecord, error) {
+	record := localTargetRecord{Invariant: invariant, Stimulus: contenderStimuli[invariant]}
+	source, destination := runner.workload.initiator, runner.workload.localTarget
+	telegram := IdentificationWorkload(destination, 1)[0]
+	if _, err := ClassifyTelegram(telegram); err != nil {
+		return record, err
+	}
+	if !isLocalTargetCell(invariant) || !runner.workload.localTargetSet || !runner.workload.initiatorSet ||
+		!protocol.IsInitiatorCapableAddress(source) {
+		return record, fmt.Errorf("%w: invalid synthetic target workload", ErrWriteGuardRefused)
+	}
+
+	late := invariant == "PX11"
+	var before uint64
+	if late {
+		var err error
+		before, err = runner.gatewayCounter(ctx, responderEventsMetric, `event="late"`)
+		if err != nil {
+			return record, err
+		}
+	}
+	conn, err := runner.dial(ctx, runner.options.MuxENHAddr)
+	if err != nil {
+		return record, fmt.Errorf("dial mux target session: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	target := &enhContenderSession{ctx: ctx, conn: conn, timeout: clientStepTimeout}
+	if err := target.send(targetRegister, destination); err != nil {
+		return record, err
+	}
+	if err := awaitTargetFrame(target, targetRegister, destination); err != nil {
+		return record, fmt.Errorf("await TARGETED: %w", err)
+	}
+	contender, err := runner.openContenderSession(ctx)
+	if err != nil {
+		return record, err
+	}
+	defer func() { _ = contender.conn.Close() }()
+	if err := contender.send(transport.ENHReqStart, source); err != nil {
+		return record, err
+	}
+	grant, err := contender.await(func(frame transport.ENHMessage) (bool, error) {
+		if frame.Command == transport.ENHResReceived {
+			return false, nil
+		}
+		if frame.Command != transport.ENHResStarted || frame.Data != source {
+			return false, fmt.Errorf("%w: local target contender did not win START", errContenderProtocol)
+		}
+		return true, nil
+	})
+	if err != nil {
+		return record, err
+	}
+	if err := awaitTargetFrame(target, transport.ENHResReceived, grant.Data); err != nil {
+		return record, fmt.Errorf("await observed initiator: %w", err)
+	}
+	if err := contender.sendSymbol(destination); err != nil {
+		return record, err
+	}
+	if err := expectTargetFrame(target, transport.ENHResReceived, destination); err != nil {
+		return record, fmt.Errorf("await echoed destination before SLOT: %w", err)
+	}
+	slot, err := nextTargetFrame(target)
+	if err != nil {
+		return record, err
+	}
+	if slot.Command != targetSlot {
+		return record, fmt.Errorf("%w: target did not receive SLOT after the echoed destination", errContenderProtocol)
+	}
+	command := []byte{telegram.Primary, telegram.Secondary, byte(len(telegram.Data))}
+	for _, symbol := range command {
+		if err := contender.sendSymbol(symbol); err != nil {
+			return record, err
+		}
+		if err := expectTargetFrame(target, transport.ENHResReceived, symbol); err != nil {
+			return record, err
+		}
+	}
+
+	// Stage a fixed synthetic identification response only after observing
+	// the address and complete 07 04 header on the target's receive stream.
+	response := []byte{10, 0xA9, 'M', 'A', 'T', 'R', 'X', 0x01, 0x00, 0x02, 0x00}
+	response = append(response, protocol.CRC(response))
+	answer := append([]byte{protocol.SymbolAck}, response...)
+	if err := target.send(targetBegin, slot.Data); err != nil {
+		return record, err
+	}
+	for _, symbol := range answer {
+		if err := target.send(targetStage, symbol); err != nil {
+			return record, err
+		}
+	}
+	if !late {
+		if err := target.send(targetCommit, byte(len(answer))); err != nil {
+			return record, err
+		}
+		// INFO is ordered after COMMIT on this session. Its reply (or the
+		// explicit cache miss) fences staging before the contender sends CRC.
+		if err := fenceTargetCommit(target); err != nil {
+			return record, err
+		}
+	}
+	crc := protocol.CRC(append([]byte{source, destination}, command...))
+	wireCRC := escapeSymbols([]byte{crc})
+	var sentAt time.Time
+	for _, symbol := range wireCRC {
+		sentAt = time.Now()
+		if err := contender.sendSymbol(symbol); err != nil {
+			return record, err
+		}
+	}
+	if !late {
+		ack, err := contender.receive()
+		if err != nil {
+			return record, err
+		}
+		elapsed := time.Since(sentAt).Nanoseconds()
+		if ack != protocol.SymbolAck {
+			return record, fmt.Errorf("%w: local target returned %02x instead of ACK", errStimulusNotObserved, ack)
+		}
+		record.RequestToAnswerNS = &elapsed
+	}
+	for _, symbol := range wireCRC {
+		if err := expectTargetFrame(target, transport.ENHResReceived, symbol); err != nil {
+			return record, err
+		}
+	}
+	record.EchoedRequest = true
+	if late {
+		return runner.finishLateTarget(ctx, record, contender, target, byte(len(answer)), before)
+	}
+	observed := make([]byte, len(response))
+	for index := range observed {
+		observed[index], err = contender.receiveLogical()
+		if err != nil {
+			return record, err
+		}
+	}
+	if !bytes.Equal(observed, response) {
+		return record, fmt.Errorf("%w: local target identification response differs", errStimulusNotObserved)
+	}
+	if err := contender.sendSymbol(protocol.SymbolAck); err != nil {
+		return record, err
+	}
+	if err := contender.sendSymbol(protocol.SymbolSyn); err != nil {
+		return record, err
+	}
+	record.ReplyVerified = true
+	return record, nil
+}
+
+func fenceTargetCommit(target *enhContenderSession) error {
+	if err := target.send(transport.ENHReqInfo, 0x00); err != nil {
+		return err
+	}
+	frame, err := nextTargetFrame(target)
+	if err != nil {
+		return err
+	}
+	switch frame.Command {
+	case transport.ENHResErrorHost:
+		return nil
+	case transport.ENHResInfo:
+		for left := frame.Data; left > 0; left-- {
+			item, err := nextTargetFrame(target)
+			if err != nil {
+				return err
+			}
+			if item.Command != transport.ENHResInfo {
+				return fmt.Errorf("%w: target commit fence had an interrupted INFO reply", errContenderProtocol)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: target commit was interrupted by frame %x/%02x", errContenderProtocol, frame.Command, frame.Data)
+	}
+}
+
+func (runner *Runner) finishLateTarget(ctx context.Context, record localTargetRecord,
+	contender, target *enhContenderSession, count byte, before uint64) (localTargetRecord, error) {
+	if err := expectTargetFrame(target, targetSlotEnd, targetNotReady); err != nil {
+		return record, fmt.Errorf("await target cutoff: %w", err)
+	}
+	if err := target.send(targetCommit, count); err != nil {
+		return record, err
+	}
+	if err := expectTargetFrame(target, targetError, targetLate); err != nil {
+		return record, fmt.Errorf("await explicit late rejection: %w", err)
+	}
+	record.LateRejected = true
+	symbol, err := contender.receive()
+	if err != nil {
+		return record, err
+	}
+	if symbol != protocol.SymbolSyn {
+		return record, fmt.Errorf("%w: late response put %02x on the bus before SYN", errStimulusNotObserved, symbol)
+	}
+	after, err := runner.gatewayCounter(ctx, responderEventsMetric, `event="late"`)
+	if err != nil {
+		return record, err
+	}
+	if after <= before {
+		return record, fmt.Errorf("%w: late counter did not rise", errStimulusNotObserved)
+	}
+	record.LateCountIncrease = after - before
 	return record, nil
 }

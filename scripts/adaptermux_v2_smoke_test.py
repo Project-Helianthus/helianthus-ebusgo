@@ -34,6 +34,7 @@ DATA = json.loads(RECORDED.read_text(encoding="utf-8"))
 
 RAW_SYMBOL_INVARIANTS = ("AD05", "AD08", "AD12")
 GRID_INVARIANTS = ("AD01", "AD02", "AD03", "AD05", "AD06", "AD08", "AD10", "AD12", "PX01", "PX02", "PX03", "PX04", "PX12", "CX01")
+LOCAL_TARGET_INVARIANTS = ("PX09", "PX10", "PX11")
 # Invariants whose checks read AdapterMux series beyond the common surfaces.
 ADAPTER_ACTION_INVARIANTS = ("AD04", "AD09")
 PRIORITY_INVARIANTS = ("AD07",)
@@ -656,13 +657,40 @@ class RefusalTests(SmokeTestCase):
         self.assertEqual(self.stub.requests, [])
 
     def test_command_line_exit_status_of_a_refusal(self):
-        environ = self.environ("PX09", "mux", "enh")
+        environ = self.environ("PX05", "mux", "enh")
         environ["PYTHONDONTWRITEBYTECODE"] = "1"
         result = subprocess.run([sys.executable, str(SCRIPT)], env=environ, capture_output=True,
                                 text=True, timeout=60, check=False)
         self.assertEqual(result.returncode, SMOKE.EXIT_REFUSED)
         self.assertIn("refused", result.stdout)
 
+
+class LocalTargetSmokeTests(unittest.TestCase):
+    def test_only_the_late_event_counts_on_both_rows(self):
+        metric = SMOKE.MUX_RESPONDER_EVENTS
+        for row in ("ens", "enh"):
+            for name, value, increase in ((metric, "late", 1), (metric, "stale", 0),
+                                          ("unrelated_total", "late", 0)):
+                with self.subTest(row=row, series=name, event=value):
+                    baseline = {"metrics": {(metric, (("event", "late"),)): 2}, "vars": {}}
+                    current = {"metrics": {**baseline["metrics"]}, "vars": {}}
+                    key = (name, (("event", value),))
+                    current["metrics"][key] = current["metrics"].get(key, 0) + 1
+                    check = SMOKE.CHECKS["PX11"]
+                    self.assertIn(row, check["rows"])
+                    measures = SMOKE.counter_measures(baseline, current)
+                    self.assertEqual(measures["mux_responder_late"], increase)
+                    reasons = SMOKE.judge_measures(check, [baseline, current], "", measures, {})
+                    self.assertEqual(bool(reasons), increase == 0)
+
+    def test_px11_requires_the_responder_events_family(self):
+        sample = {"metrics": {(SMOKE.MUX_HELD, ()): 0}, "vars": {}}
+        self.assertIn(SMOKE.MUX_RESPONDER_EVENTS, SMOKE.missing_signals(SMOKE.CHECKS["PX11"], sample))
+
+    def test_checks_cover_exactly_the_executable_invariants(self):
+        self.assertEqual(sorted(SMOKE.CHECKS), sorted(GRID_INVARIANTS + ADAPTER_ACTION_INVARIANTS
+                                                      + PRIORITY_INVARIANTS + LOCAL_TARGET_INVARIANTS + ("DS01", "ES01")))
+        self.assertFalse(set(SMOKE.CHECKS) & set(SMOKE.RESERVED))
 
 class ClientCellTests(SmokeTestCase):
     """The gateway's side of AD05, AD08 and AD12: each passes with the frames
@@ -1793,10 +1821,6 @@ class ReadOnlyTests(SmokeTestCase):
                     SMOKE.guard_mcp_tool(tool)
         self.assertEqual(SMOKE.guard_graphql(SMOKE.GRAPHQL_SEMANTIC_QUERY), SMOKE.GRAPHQL_SEMANTIC_QUERY)
 
-    def test_checks_cover_exactly_the_executable_invariants(self):
-        self.assertEqual(sorted(SMOKE.CHECKS), sorted(GRID_INVARIANTS + ADAPTER_ACTION_INVARIANTS
-                                                      + PRIORITY_INVARIANTS + ("DS01", "ES01")))
-        self.assertFalse(set(SMOKE.CHECKS) & set(SMOKE.RESERVED))
 
 
 if __name__ == "__main__":

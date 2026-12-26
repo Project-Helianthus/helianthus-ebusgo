@@ -40,8 +40,12 @@ func TestTransportGateDeclarationRenderingCoversEveryCellField(t *testing.T) {
 		"invariant":  func(cases []TopologyCase) { cases[0].AdapterMux.Invariant = "AD02" },
 		"category":   func(cases []TopologyCase) { category := CategoryRespec; cases[0].AdapterMux.Reserved = &category },
 		"executable": func(cases []TopologyCase) {
-			cases[len(cases)-1].AdapterMux.Reserved = nil
-			cases[19].AdapterMux.Reserved = nil
+			for _, testCase := range cases {
+				if testCase.ID == "ENS-PX05" {
+					testCase.AdapterMux.Reserved = nil
+					return
+				}
+			}
 		},
 		"cell count":  func(cases []TopologyCase) {},
 		"xf reason":   func(cases []TopologyCase) {},
@@ -185,7 +189,7 @@ func TestTransportGateAcceptsTheRunnersReport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gate check: %v: %s", err, output)
 	}
-	if !strings.HasPrefix(string(output), "transport gate: PASS (suite=adaptermux-v2, matrix_inventory_version=3, total=173;") {
+	if !strings.Contains(string(output), fmt.Sprintf("transport gate: PASS (suite=adaptermux-v2, matrix_inventory_version=%s, total=173;", AdapterMuxV2InventoryVersion)) {
 		t.Fatalf("gate check did not accept the runner's report:\n%s", output)
 	}
 }
@@ -205,7 +209,7 @@ func renderGateDeclaration(cases []TopologyCase, bi02Reason string, expectedFail
 	fmt.Fprintf(&builder, "    %q: (%q, %q),\n", "BI-01", caseOutcomeBlocked, infraReasonAdapterNoSignal)
 	bi02 := CategoryBI02
 	bi02.Reason = bi02Reason
-	for _, category := range []ReservedCategory{bi02, CategoryPL01, CategoryPL02, CategoryPL04} {
+	for _, category := range []ReservedCategory{bi02, CategoryPL01, CategoryPL04} {
 		if !category.GateAccepts {
 			continue
 		}

@@ -67,12 +67,12 @@ for line in declared["CELLS"].strip().splitlines():
 
 by_id = {case["case_id"]: case for case in cases}
 report = {
-    "suite": "adaptermux-v2", "matrix_inventory_version": "3", "session_id": "session-a",
+    "suite": "adaptermux-v2", "matrix_inventory_version": "4", "session_id": "session-a",
     "candidate": "candidate-a", "target": "local", "cases": cases,
 }
 
 executable = by_id["ENS-AD01"]
-reserved_planned = by_id["ENS-PX09"]
+reserved_planned = by_id["ENS-PX05"]
 reserved_blocked = by_id["UARTENS-AD01"]
 changes = {
     "pass": lambda: None,
@@ -168,19 +168,19 @@ inventory() {
   printf 'transport gate: adaptermux-v2 report does not carry the declared inventory of 173 cells exactly (1 problem(s)).\ntransport gate:   %s' "$1"
 }
 
-by_transport='ENS: pass=18, planned=7; ENH: pass=19, planned=7; UDP: pass=1, planned=24; TCP: pass=1, planned=24; UARTENS: blocked-infra=24; UARTENH: blocked-infra=24; UARTRAW: blocked-infra=24'
-pass_prefix='transport gate: PASS (suite=adaptermux-v2, matrix_inventory_version=3, total=173;'
+by_transport='ENS: pass=21, planned=4; ENH: pass=22, planned=4; UDP: pass=1, planned=24; TCP: pass=1, planned=24; UARTENS: blocked-infra=24; UARTENH: blocked-infra=24; UARTRAW: blocked-infra=24'
+pass_prefix='transport gate: PASS (suite=adaptermux-v2, matrix_inventory_version=4, total=173;'
 check_report 'complete matrix report passes' pass \
-  "${pass_prefix} blocked-infra=72, pass=39, planned=62; by transport: ${by_transport})."
+  "${pass_prefix} blocked-infra=72, pass=45, planned=56; by transport: ${by_transport})."
 check_report 'executable cell without adapter signal is accepted' blocked-no-signal \
-  "${pass_prefix} blocked-infra=73, pass=38, planned=62; by transport: ${by_transport/ENS: pass=18/ENS: blocked-infra=1, pass=17})."
+  "${pass_prefix} blocked-infra=73, pass=44, planned=56; by transport: ${by_transport/ENS: pass=21/ENS: blocked-infra=1, pass=20})."
 
 check_report 'non-JSON report' not-json 'transport gate: invalid matrix report (not readable JSON: JSONDecodeError).'
 check_report 'report nested too deeply' too-deep 'transport gate: invalid matrix report (not readable JSON: RecursionError).'
 check_report 'report of another suite' other-suite \
   "transport gate: invalid matrix report (suite 'another-suite', want 'adaptermux-v2': the index.json written by cmd/matrix-runner)."
 check_report 'report of another inventory version' old-version \
-  "transport gate: adaptermux-v2 report has matrix_inventory_version '1'; the gate declares '3'."
+  "transport gate: adaptermux-v2 report has matrix_inventory_version '1'; the gate declares '4'."
 check_report 'report without session' no-session 'transport gate: adaptermux-v2 report has no session_id.'
 check_report 'report without candidate' no-candidate 'transport gate: adaptermux-v2 report has no candidate.'
 check_report 'report without target' no-target 'transport gate: adaptermux-v2 report has no target.'
@@ -207,14 +207,14 @@ check_report 'unexpected pass' xpass "$(result 'ENS-AD01: unexpected xpass')"
 check_report 'expected failure outside the inventory' xfail \
   "$(result 'ENS-AD01: xfail outside the expected-failure inventory or with another expectation')"
 check_report 'planned executable cell' planned \
-  "$(result 'ENS-AD01: planned outside PL-01, PL-02 and PL-04 (reason missing)')"
+  "$(result 'ENS-AD01: planned outside PL-01 and PL-04 (reason missing)')"
 check_report 'blocked cell with another reason' blocked-other \
   "$(result 'ENS-AD01: blocked-infra with unaccepted reason other')"
 check_report 'outcome that is not a string' not-a-string "$(result "ENS-AD01: unknown outcome ['pass']")"
 check_report 'reserved cell with another outcome' reserved-outcome \
-  "$(result 'ENS-PX09: reserved cell of PL-02 must be planned with reason mux_local_responder_not_implemented, got pass (mux_local_responder_not_implemented)')"
+  "$(result 'ENS-PX05: reserved cell of PL-04 must be planned with reason fifo_order_superseded_by_address_priority, got pass (fifo_order_superseded_by_address_priority)')"
 check_report 'planned cell with another reason' planned-reason \
-  "$(result 'ENS-PX09: reserved cell of PL-02 must be planned with reason mux_local_responder_not_implemented, got planned (other)')"
+  "$(result 'ENS-PX05: reserved cell of PL-04 must be planned with reason fifo_order_superseded_by_address_priority, got planned (other)')"
 check_report 'blocked reserved cell with another reason' infra-reason \
   "$(result 'UARTENS-AD01: reserved cell of BI-02 must be blocked-infra with reason uart_direct_hardware_absent, got blocked-infra (other)')"
 check_report 'executable cell without hardware setup' no-setup \

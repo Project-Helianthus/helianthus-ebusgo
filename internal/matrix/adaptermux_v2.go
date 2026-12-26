@@ -19,7 +19,8 @@ const (
 	// FIFO-order cells PX05–PX08 moved to PL-04.
 	// Version 3: AD05, AD08 and AD12 are executed, with workloads and pass
 	// criteria; the category that reserved them is gone.
-	AdapterMuxV2InventoryVersion = "3"
+	// Version 4 executes the local responder cells on ENS and ENH.
+	AdapterMuxV2InventoryVersion = "4"
 )
 
 const (
@@ -78,7 +79,6 @@ type ReservedCategory struct {
 var (
 	CategoryBI02 = ReservedCategory{ID: "BI-02", Outcome: caseOutcomeBlocked, Reason: "uart_direct_hardware_absent", GateAccepts: true}
 	CategoryPL01 = ReservedCategory{ID: "PL-01", Outcome: caseOutcomePlanned, Reason: "mux_southbound_plain_not_implemented", GateAccepts: true}
-	CategoryPL02 = ReservedCategory{ID: "PL-02", Outcome: caseOutcomePlanned, Reason: "mux_local_responder_not_implemented", GateAccepts: true}
 	// CategoryPL04 holds the cells that assert FIFO registration order
 	// between external contenders. Address priority replaced FIFO order
 	// (docs/architecture/adapter-arbitration-decision.md of
@@ -148,8 +148,6 @@ type InvariantSpec struct {
 	Northbound    string    `json:"northbound_client"`
 	Workload      string    `json:"workload"`
 	PassCriterion string    `json:"pass_criterion"`
-	// localResponder marks PX09–PX11 (PL-02).
-	localResponder bool
 	// fifoOrderSuperseded marks the FIFO-order cells PX05–PX08 (PL-04).
 	fifoOrderSuperseded bool
 	// respec marks the cells awaiting re-specification (none today).
@@ -252,12 +250,18 @@ var adapterMuxInvariants = []InvariantSpec{
 		Assertion: "requeue-after-timeout receives a new FIFO position and cannot steal priority from an older contender"},
 	{ID: "PX08", Family: FamilyPX, Class: CellClassQuery, Northbound: NorthboundSyntheticENH, fifoOrderSuperseded: true,
 		Assertion: "equal-initiator FIFO ordering is preserved"},
-	{ID: "PX09", Family: FamilyPX, Class: CellClassNotExecuted, Northbound: NorthboundNone, localResponder: true,
-		Assertion: "local target observes request only from echoed RECEIVED path, never from owner SEND intent"},
-	{ID: "PX10", Family: FamilyPX, Class: CellClassNotExecuted, Northbound: NorthboundNone, localResponder: true,
-		Assertion: "local emulated target response inside responder window remains coherent"},
-	{ID: "PX11", Family: FamilyPX, Class: CellClassNotExecuted, Northbound: NorthboundNone, localResponder: true,
-		Assertion: "late responder bytes are rejected and counted"},
+	{ID: "PX09", Family: FamilyPX, Class: CellClassQuery, Northbound: NorthboundSyntheticENH,
+		Workload:      "one identification request to a synthetic mux target",
+		PassCriterion: smokeCriterion + "; target observes the complete echoed identification and the contender verifies the reply",
+		Assertion:     "local target observes request only from echoed RECEIVED path, never from owner SEND intent"},
+	{ID: "PX10", Family: FamilyPX, Class: CellClassQuery, Northbound: NorthboundSyntheticENH,
+		Workload:      "one identification request to a synthetic mux target",
+		PassCriterion: smokeCriterion + "; contender verifies the reply and records the request-to-ACK duration",
+		Assertion:     "local emulated target response inside responder window remains coherent"},
+	{ID: "PX11", Family: FamilyPX, Class: CellClassQuery, Northbound: NorthboundSyntheticENH,
+		Workload:      "one identification request to a synthetic mux target",
+		PassCriterion: smokeCriterion + "; target receives the late error, no reply reaches the contender, and the late counter rises",
+		Assertion:     "late responder bytes are rejected and counted"},
 	{ID: "PX12", Family: FamilyPX, Class: CellClassQuery, Northbound: NorthboundSyntheticENH,
 		Assertion:     "non-owner/non-responder sends are rejected during active transaction",
 		Workload:      syntheticWorkload,
@@ -311,7 +315,7 @@ func (cell AdapterMuxCell) Executable() bool {
 	return cell.Reserved == nil
 }
 
-// reservedCategoryFor applies the category precedence BI-02, PL-01, PL-02,
+// reservedCategoryFor applies the category precedence BI-02, PL-01,
 // PL-04, then re-specification.
 func reservedCategoryFor(row adapterMuxRow, spec InvariantSpec) *ReservedCategory {
 	var category ReservedCategory
@@ -320,8 +324,6 @@ func reservedCategoryFor(row adapterMuxRow, spec InvariantSpec) *ReservedCategor
 		category = CategoryBI02
 	case row.plain:
 		category = CategoryPL01
-	case spec.localResponder:
-		category = CategoryPL02
 	case spec.fifoOrderSuperseded:
 		category = CategoryPL04
 	case spec.respec:
@@ -436,8 +438,8 @@ func ebusdTransportFor(compat compatSpec) Transport {
 	return ""
 }
 
-// cellClass returns the classification a cell carries: UART rows and the
-// local-responder cells are never executed; the plain rows need an adapter
+// cellClass returns the classification a cell carries: UART rows are
+// never executed; the plain rows need an adapter
 // protocol change once they leave PL-01.
 func cellClass(row adapterMuxRow, spec InvariantSpec) CellClass {
 	switch {

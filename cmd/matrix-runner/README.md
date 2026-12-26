@@ -25,7 +25,7 @@ Case IDs are `<TRANSPORT>-<INVARIANT>`. Transports in axis-1 order are `ENS`,
 `ENH`, `UDP`, `TCP`, `UARTENS`, `UARTENH` and `UARTRAW`. Each transport has
 AD01–AD10, AD12, PX01–PX12 and CX01. The compatibility cells come last:
 `ENS-DS01`, `ENH-DS01`, `UDP-DS01`, `TCP-DS01` and `EBUSD-ES01`.
-`matrix_inventory_version` is `3`. Adding, removing or renaming a cell, or
+`matrix_inventory_version` is `4`. Adding, removing or renaming a cell, or
 changing a cell's assertion, category or workload, bumps it.
 
 Reserved cells are written without executing any command. When a cell matches
@@ -35,7 +35,6 @@ more than one category, the first matching row below wins:
 |---|---|---|---|---|
 | BI-02 | `blocked-infra` (`infra_reason`) | `uart_direct_hardware_absent` | every `UART*` cell | 72 |
 | PL-01 | `planned` (`planned_reason`) | `mux_southbound_plain_not_implemented` | every `UDP-*`, `TCP-*` grid cell | 48 |
-| PL-02 | `planned` | `mux_local_responder_not_implemented` | `ENS`/`ENH` × PX09–PX11 | 6 |
 | PL-04 | `planned` | `fifo_order_superseded_by_address_priority` | `ENS`/`ENH` × PX05–PX08 | 8 |
 
 PL-04 holds the cells that assert FIFO registration order between external
@@ -46,8 +45,8 @@ category RS (`cell_awaiting_respecification`, not accepted by the gate) stays
 defined for a future re-specification, and no cell carries it.
 
 The expected-failure inventory is fixed: XF-01 on `TCP-CX01` only, and no
-option changes it. The 39 executable cells are `ENS`/`ENH` × AD01–AD10, AD12,
-PX01–PX04, PX12, CX01, plus the five compatibility cells.
+option changes it. The 45 executable cells are `ENS`/`ENH` × AD01–AD10, AD12,
+PX01–PX04, PX09–PX12, CX01, plus the five compatibility cells.
 
 ## Flags
 
@@ -71,7 +70,8 @@ PX01–PX04, PX12, CX01, plus the five compatibility cells.
 | `--ebusd-command-addr host:port` | ebusd command port for the ebusd workload and the guarded relay |
 | `--vrc-explorer-command <path>` | VRC Explorer executable for CX01 with `--external-client vrc-explorer` |
 | `--workload-initiator-addr <hex>` | initiator address of the harness clients |
-| `--workload-target-addr <hex>` | target of the identification workload |
+| `--workload-target-addr <hex>` | target on the bus for the ordinary identification workload |
+| `--local-target-addr <hex>` | unused responder-only address for the mux target in PX09–PX11 |
 
 `--session-id`, `--candidate` and `--hardware-setup` are required with
 `--transports` and with `--execute`. Labels may contain letters, digits, `.`,
@@ -94,7 +94,7 @@ for setup in ENS ENH UDP TCP; do
     --stop-ebusd scripts/adaptermux_v2_addon_stop.sh \
     --smoke-command "python3 scripts/adaptermux_v2_smoke.py" \
     --mux-enh-addr ... --ebusd-command-addr ... \
-    --workload-initiator-addr f7 --workload-target-addr 15
+    --workload-initiator-addr f7 --workload-target-addr 15 --local-target-addr "$LOCAL_TARGET_HEX"
 done
 matrix-runner --output-dir results-session-a \
   --transports UARTENS,UARTENH,UARTRAW --hardware-setup setup-none \
@@ -164,7 +164,7 @@ smoke command uses them to run the check for that invariant.
   again, at that moment, for the case ID typed on the terminal; without it
   (skipped, or no terminal) the cell fails and says so in its reasons. Set
   `MATRIX_SMOKE_WINDOW_SEC` long enough for the action and the recovery.
-- PX cells also run the synthetic ENH contender on the mux ENH listener. It
+- PX01–PX04 and PX12 also run the synthetic ENH contender on the mux ENH listener. It
   drives the stimulus of the cell's own invariant, then three 07 04
   identification telegrams through START/SEND, with every echoed symbol and
   the response CRC verified; the telegrams must complete after the stimulus.
@@ -172,7 +172,7 @@ smoke command uses them to run the check for that invariant.
 
   | Invariant | Stimulus | The contender requires |
   |---|---|---|
-  | PX01 | one START and an INFO request, then, once the bid is shown forwarded (see below), a START for a different initiator so the first bid is replaced | a STARTED or FAILED before that proof, or buffered with it, makes the contender bid again, it does not end the stimulus; silence is not proof the bid was forwarded; the replacement is granted once; the workload bids with the replacement initiator; a STARTED or FAILED naming the replaced initiator, or one that no outstanding START explains, fails the cell from the replacement START on, including one that arrives together with the replacement grant, during the workload and until the absorb bound after the replacement |
+  | PX01 | one START, then, once the initiator handoff counter increases, a START for a different initiator so the first bid is replaced | a STARTED or FAILED before that proof, or buffered with it, makes the contender bid again, it does not end the stimulus; silence is not proof the bid was forwarded; the replacement is granted once; the workload bids with the replacement initiator; a STARTED or FAILED naming the replaced initiator, or one that no outstanding START explains, fails the cell from the replacement START on, including one that arrives together with the replacement grant, during the workload and until the absorb bound after the replacement |
   | PX02 | one START and an INFO request, then the session closes once the bid is shown forwarded (see below), leaving it for the absorb barrier | a STARTED or FAILED before that proof, or buffered with it, makes the contender bid again; silence is not proof the bid was forwarded; the next session bids with a different initiator and its telegrams complete; a grant handed out before the barrier absorbed the cancelled bid's result reaches that session as a STARTED or FAILED naming the cancelled initiator, or as one that no outstanding START explains, and fails the cell until the absorb bound after the close |
   | PX03 | the contender wins the bus, sends the command up to its length byte and stops before the CRC, so no command ACK can come | the bus closes the telegram with SYN; the contender bids again at once |
   | PX04 | the contender wins the bus and completes its command; a controlled target stops mid-response and SYN arrives while response bytes are still missing | the next bid is granted from that state; a target that delivers its whole response fails the cell |
@@ -180,13 +180,13 @@ smoke command uses them to run the check for that invariant.
 
   The absorb bound is the mux's default START deadline of 5 s: a result of
   a replaced or cancelled bid can still arrive until then, so PX01 and PX02
-  watch for it that long. The mux selects an idle bid at a received SYN and
-  writes it to the adapter in the same step, but it delivers that SYN to the
-  sessions before the step, so the SYN alone is not proof. The contender
-  writes an INFO request after each START: the mux session answers it only
-  after it queued the bid, so a SYN delivered after the whole answer is one
-  the bid waited for, and the next symbol the mux delivers after that SYN
-  comes after the step that forwarded the bid. Silence is not proof. The replacement initiator, also used by the PX02 workload, is the
+  watch for it that long. The runner reads
+  `ebus_adaptermux_start_handoffs_total{initiator="0x…"}` before sending START.
+  An increase for the same initiator proves the handoff. The runner reads the
+  same `MATRIX_METRICS_URL` or `MATRIX_GATEWAY_BASE_URL/metrics` as smoke. An
+  unavailable counter leaves the cell unmeasured and prevents a pass.
+  Reserve the test initiator for the contender during these cases. The
+  replacement initiator, also used by the PX02 workload, is the
   first of F1, F3, F7, 71, 31, 13, 17, 10, 30, 70 and FF that differs from
   `--workload-initiator-addr`; choose a setup where no device uses it.
 
@@ -195,6 +195,17 @@ smoke command uses them to run the check for that invariant.
   contender would then be in the response-ACK phase. Every stimulus sends
   only symbols of an allowlisted identification telegram, or a SYN, so no
   request other than 07 04 can reach a device.
+- PX09–PX11 open a separate mux target session at `--local-target-addr`.
+  Choose an unused responder-only address distinct from the ordinary
+  workload target. The target stages a synthetic answer only after it sees
+  the echoed 07 04 header. PX09 checks the target stream and the complete
+  identification answer. PX10 also records `request_to_answer_ns` from
+  sending the last request symbol to receiving ACK at the contender. This
+  is elapsed client time and includes transport and scheduling overhead.
+  PX11 holds COMMIT until the target reports the request ended without a
+  ready answer. The target must return the late error, the contender must
+  see SYN without a reply, and the `late` responder event counter must rise.
+  `logs/client.json` records these observations.
 - CX01 runs the client chosen with `--external-client`. With `ebusd`, it is
   the ebusd workload. With `vrc-explorer`, it is a read-only scan whose only
   endpoint is the guarded ebusd command relay.

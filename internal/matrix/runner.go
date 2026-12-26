@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,7 @@ type RunnerOptions struct {
 	// harness clients use and the target of their identification requests.
 	WorkloadInitiator string
 	WorkloadTarget    string
+	LocalTarget       string
 	// ConfirmAdapterAction is asked immediately before a W-class cell runs
 	// its first command; without a confirmation the cell fails unexecuted.
 	ConfirmAdapterAction func(caseID string, action string) bool
@@ -87,9 +89,11 @@ type Runner struct {
 	nowUTC  func() time.Time
 
 	// Client workload plumbing.
-	workload workloadAddresses
-	dial     func(ctx context.Context, address string) (net.Conn, error)
-	listen   func(network string, address string) (net.Listener, error)
+	workload      workloadAddresses
+	dial          func(ctx context.Context, address string) (net.Conn, error)
+	metricsClient *http.Client
+	metricsURL    string
+	listen        func(network string, address string) (net.Listener, error)
 }
 
 const (
@@ -142,7 +146,9 @@ func NewRunner(options RunnerOptions) (*Runner, error) {
 		dial: func(ctx context.Context, address string) (net.Conn, error) {
 			return dialer.DialContext(ctx, "tcp", address)
 		},
-		listen: net.Listen,
+		listen:        net.Listen,
+		metricsClient: http.DefaultClient,
+		metricsURL:    gatewayMetricsURL(),
 	}, nil
 }
 

@@ -52,6 +52,7 @@ func parseOptions(args []string, stderr io.Writer) (matrix.RunnerOptions, *flag.
 	flags.StringVar(&options.ExplorerCommand, "vrc-explorer-command", "", "VRC Explorer executable run as a guarded read-only scan for CX01")
 	flags.StringVar(&options.WorkloadInitiator, "workload-initiator-addr", "", "initiator address (hex) of the harness clients")
 	flags.StringVar(&options.WorkloadTarget, "workload-target-addr", "", "target address (hex) of the identification workload")
+	flags.StringVar(&options.LocalTarget, "local-target-addr", "", "unused responder-only address (hex) for the synthetic target in PX09–PX11")
 	if err := flags.Parse(args); err != nil {
 		return options, flags, err
 	}

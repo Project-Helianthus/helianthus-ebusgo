@@ -12,6 +12,7 @@ import (
 
 	"github.com/Project-Helianthus/helianthus-ebusgo/adaptermux/v8classifier"
 	"github.com/Project-Helianthus/helianthus-ebusgo/protocol"
+	"github.com/Project-Helianthus/helianthus-ebusgo/transport"
 )
 
 func openUpstream(t *testing.T) (*Mux, *respUp, *respSess) {
@@ -887,4 +888,167 @@ func driveGrant(t *testing.T, m *Mux, up *respUp, a, b *respSess) {
 		t.Fatal("hand-off was true before RequestStart returned")
 	}
 	up.blockStart <- struct{}{}
+}
+
+// Keep the logical event path visible while hiding raw-symbol observation.
+type logicalResponderUpstream struct {
+	interfaceResponderUpstream
+}
+
+type interfaceResponderUpstream interface {
+	transport.RawTransport
+	transport.StreamEventReader
+	RequestStart(byte) error
+	SendResponderBytes([]byte) (int, error)
+	ArbitrationSendsSource() bool
+	BytesAreUnescaped() bool
+}
+
+func TestZS356TargetSlotFromContender(t *testing.T) {
+	const source, target = byte(0x10), byte(0x08)
+	for _, name := range []string{"ens", "enh"} {
+		t.Run(name, func(t *testing.T) {
+			for _, scenario := range []string{"observed source", "contender START", "logical contender START", "late COMMIT", "cancelled START", "lost START"} {
+				t.Run(scenario, func(t *testing.T) {
+					contends := scenario != "observed source"
+					wantSlot := scenario != "cancelled START" && scenario != "lost START"
+					late := scenario == "late COMMIT"
+					host, adapter := net.Pipe()
+					_ = adapter.SetDeadline(time.Now().Add(4 * time.Second))
+					up := transport.NewENHTransport(host, time.Second, time.Second)
+					if name == "ens" {
+						up = transport.NewENSTransport(host, time.Second, time.Second)
+					}
+					var upstream transport.RawTransport = up
+					if scenario == "logical contender START" {
+						upstream = logicalResponderUpstream{up}
+					}
+					m := newRespMux(t, upstream)
+					m.cfg.Protocol = name
+					m.wg.Add(2)
+					go m.readLoop()
+					go m.sendLoop()
+					defer func() {
+						m.cancel()
+						_ = adapter.Close()
+						_ = up.Close()
+						m.wg.Wait()
+					}()
+					targetSession := addRespSession(t, m)
+					targetAndWait(t, targetSession, target)
+					send := func(command transport.ENHCommand, data byte) {
+						t.Helper()
+						if _, err := adapter.Write(enhCmd(byte(command), data)); err != nil {
+							t.Fatal(err)
+						}
+					}
+					expect := func(command transport.ENHCommand, data byte) {
+						t.Helper()
+						var p [2]byte
+						if _, err := io.ReadFull(adapter, p[:]); err != nil {
+							t.Fatal(err)
+						}
+						if want := enhCmd(byte(command), data); !bytes.Equal(p[:], want) {
+							t.Fatalf("adapter command %x, want %x", p, want)
+						}
+					}
+					var contender *respSess
+					if contends {
+						contender = addRespSession(t, m)
+						contender.write(t, enhCmd(byte(transport.ENHReqStart), source))
+						waitUntil(t, func() bool {
+							m.stateMu.Lock()
+							defer m.stateMu.Unlock()
+							return len(m.arb.snapshotBids()) > 0
+						})
+						send(transport.ENHResReceived, protocol.SymbolSyn)
+						expect(transport.ENHReqStart, source)
+						switch scenario {
+						case "cancelled START":
+							m.RemoveSession(contender.id)
+							send(transport.ENHResStarted, source)
+						case "lost START":
+							send(transport.ENHResFailed, 0x31)
+							waitSuffix(t, contender, enhCmd(byte(transport.ENHResFailed), 0x31))
+						default:
+							send(transport.ENHResStarted, source)
+							waitSuffix(t, contender, enhCmd(byte(transport.ENHResStarted), source))
+						}
+					} else {
+						send(transport.ENHResReceived, protocol.SymbolSyn)
+						send(transport.ENHResReceived, source)
+					}
+					body := []byte{target, 0x07, 0x04, 0x00}
+					body = append(body, protocol.CRC(append([]byte{source}, body...)))
+					reply := []byte{protocol.SymbolAck, 0x01, protocol.SymbolEscape}
+					reply = append(reply, protocol.CRC(reply[1:]))
+					if scenario == "logical contender START" {
+						reply = []byte{protocol.SymbolAck, 0x00, protocol.CRC([]byte{0x00})}
+					}
+					var crcAt time.Time
+					for index, symbol := range body {
+						if contends && wantSlot {
+							contender.write(t, enhCmd(byte(transport.ENHReqSend), symbol))
+							expect(transport.ENHReqSend, symbol)
+							if index == 0 {
+								m.responder.mu.Lock()
+								reserved := m.responder.slot != nil
+								m.responder.mu.Unlock()
+								if reserved {
+									t.Fatal("local SEND intent reserved a slot before any destination echo")
+								}
+							}
+						}
+						if index == len(body)-1 {
+							crcAt = time.Now()
+						}
+						send(transport.ENHResReceived, symbol)
+						if contends && wantSlot {
+							waitSuffix(t, contender, []byte{symbol})
+						}
+						if index == 0 && wantSlot {
+							waitSuffix(t, targetSession, enhCmd(extNibbleBegin, 1))
+							if !late {
+								commitSlot(t, m, targetSession, reply)
+							}
+						}
+					}
+					if late {
+						waitSuffix(t, targetSession, enhCmd(extNibbleStage, endNotReady))
+						before := m.ResponderDiagnostics().Late
+						targetSession.write(t, enhCmd(extNibbleCommit, byte(len(reply))))
+						waitSuffix(t, targetSession, enhCmd(extNibbleTargetError, reasonLate))
+						if after := m.ResponderDiagnostics().Late; after != before+1 {
+							t.Fatalf("late counter changed from %d to %d, want one rejection", before, after)
+						}
+					} else if wantSlot {
+						for index, symbol := range expandPhysical(reply) {
+							expect(transport.ENHReqSend, symbol)
+							if index == 0 {
+								t.Logf("scripted CRC-to-ACK elapsed: %v", time.Since(crcAt))
+							}
+							send(transport.ENHResReceived, symbol)
+						}
+						waitUntil(t, func() bool {
+							m.responder.mu.Lock()
+							defer m.responder.mu.Unlock()
+							return m.responder.phase == phReply
+						})
+						send(transport.ENHResReceived, protocol.SymbolAck)
+					}
+					send(transport.ENHResReceived, protocol.SymbolSyn)
+					stream := waitSuffix(t, targetSession, enhCmd(byte(transport.ENHResReceived), protocol.SymbolSyn))
+					// The first SYN could still be the suffix of a queued frame.
+					waitUntil(t, func() bool {
+						stream = targetSession.bytes()
+						return bytes.Count(stream, enhCmd(byte(transport.ENHResReceived), protocol.SymbolSyn)) == 2
+					})
+					slots := bytes.Count(stream, enhCmd(extNibbleBegin, 1))
+					if wantSlot && slots != 1 || !wantSlot && slots != 0 {
+						t.Fatalf("SLOT count = %d, want one only for an observed or granted request: %x", slots, stream)
+					}
+				})
+			}
+		})
+	}
 }
